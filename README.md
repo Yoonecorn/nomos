@@ -1,129 +1,115 @@
-# nomos (v2.6.0)
+# NOMOS
 
-[![Paper PDF (v2.1 manuscript)](https://img.shields.io/badge/Paper-PDF%20(v2.1)-b31b1b.svg)](https://github.com/openevidence/nomos/blob/main/paper/NOMOS.pdf)
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://raw.githubusercontent.com/openevidence/nomos/main/paper/NOMOS.pdf)
+[![PyPI version](https://img.shields.io/pypi/v/nomos-grn.svg)](https://pypi.org/project/nomos-grn/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://raw.githubusercontent.com/openevidence/nomos/main/LICENSE)
 
-**Zero-tuning gene regulatory network inference at atlas scale.**
+**NOMOS** infers directed gene regulatory networks with finite-sample false discovery control from bulk or single-cell expression matrices, with zero tuning knobs.
 
-https://github.com/user-attachments/assets/660e1f7b-fced-461d-8e43-ec10849a3294
+Starting in **v2.8.0**, NOMOS drops PyTorch completely. It ships as a **0.95 MiB** wheel with a unified double-precision (FP64) NumPy/SciPy CPU backend and a built-in native CUDA driver (`ctypes`, Volta through Blackwell), cutting GPU host memory up to **6.5x**, cutting combined GPU+host memory up to **5.2x** (saving **4.03 GiB** at one million cells and **6.09 GiB** at 36,601 genes), speeding up CPU start-to-finish runs **2.04x to 3.14x** (fit alone **1.22x to 3.66x**), and keeping CPU and GPU outputs aligned across all 13 open benchmarks (relative L2 at most **2.14e-12** on Papalexi, **8.67e-15** on 310k-cell Replogle, maximum weight difference at most **2.57e-11** on Jackson, and 0 discovery flips). Across the 13 open benchmarks, 94 of 104 dataset-metric scores match v2.6.0 to four decimals, 8 move by under 0.04%, and NeurIPS bone marrow moves from 9.184 to 9.158 (-0.29%) overall while recovering v2.5.0's within-regulator early precision (8.63 to 9.18, +6.4%).
 
-*nomos — Which gene would you follow? (4:50 explainer; [full 1080p60 master MP4](https://github.com/openevidence/nomos/releases/download/v1.3.0/NOMOS_explainer_1080p60.mp4)).*
+![NOMOS Benchmark Plate](https://raw.githubusercontent.com/openevidence/nomos/main/figures/fig1_nomos_benchmark_plate.png)
 
-`nomos` infers directed, signed transcription-factor-to-target networks from single-cell, Perturb-seq, bulk RNA-seq, or microarray expression matrices with deterministic e-value FDR control. Observational e-BH q-values test conditional association under standard identifiability assumptions (absent rotational-twin unmeasured confounders), while supplying `perturbation_key` adds interventional depth-stratified evidence.
+## What is new in v2.8.0
 
-![nomos v2.6.0 Benchmark Plate](https://raw.githubusercontent.com/openevidence/nomos/main/figures/fig1_nomos_benchmark_plate.png)
+- **100% PyTorch-free CPU and GPU stack (0.95 MiB wheel):** `pip install nomos-grn` installs only NumPy, SciPy, and pandas. GPU acceleration uses bundled, bit-reproducible Volta-through-Blackwell CUDA binaries loaded directly through the NVIDIA driver, with automatic fallback to CPU if no compatible GPU is available.
+- **Much lower memory and faster startup on matched hardware:** On the same NVIDIA L4 GPU, DREAM4 cold-start combined memory drops from 4,841 MiB to 936 MiB (5.17x less, 6.46x less host RAM) and total runtime drops from 12.73 s to 4.41 s; at one million cells, combined memory drops by 4.03 GiB on L4 (11,643 to 7,515 MiB) and 4.01 GiB on L40S (11,900 to 7,789 MiB, fitting in 23.46 s). On matched 16-vCPU CPU nodes, peak RAM drops 2.0x to 2.5x on DREAM4/DREAM5 and 10k cohorts while start-to-finish runtime speeds up 2.04x to 3.14x (fit alone 1.22x to 3.66x).
+- **One unified FP64 engine across CPU and GPU:** CPU and native CUDA execute the same IEEE-754 double-precision equations, agreeing to at most 2.14e-12 relative L2 (Papalexi; 8.67e-15 on 310k-cell Replogle) and 2.57e-11 maximum weight difference (Jackson) with 0 discovery flips across all 13 open benchmarks.
+- **Close v2.6.0 accuracy parity and zero open hand-set constants:** Replacing the fixed column-shrinkage constant (`16.0`) with the derived half-normal median minimax formula leaves zero open hand-set sensitive constants while keeping 94 of 104 dataset-metric scores identical to four decimals (mean AUPRC ratio 11.7327, AUROC 0.7723, direction accuracy 0.7465, within-target early precision 19.1531) and recovering v2.5.0's within-regulator early precision on NeurIPS bone marrow (8.63 in v2.6.0 to 9.18 in v2.8.0, matching v2.5.0's 9.1791).
+- **Hardened GPU runtime and batch scale invariance:** Multi-batch variance harmonization now uses a scale-relative floor (invariant from 1e-11x to 1e+9x rescaling), CUDA memory pools release memory immediately on mid-fit exceptions, and non-finite inputs stay non-finite through packed matrix products.
 
-## Installation
+## Installation and Quick Start
 
 ```bash
 pip install nomos-grn
 ```
 
-Requires Python 3.10+, NumPy, SciPy, PyTorch, and pandas (CUDA optional for GPU acceleration; optional: `anndata`).
-
-## Quick Start
-
 ```python
-from nomos import Nomos
+import nomos
 
-# Fit a directed GRN from an AnnData object or matrix (cells x genes)
-res = Nomos().fit(adata, tf_names=tf_list, batch_key="donor", compute_fdr=True)
-
-edges = res.regulons(fdr=0.05, top_k=50)   # ranked DataFrame of directed edges
-res.to_anndata(adata)                      # stores weights, q-values, and metadata in adata.uns["nomos"]
-
-# Independent per-cell-type GRNs
-res_ct = Nomos().fit(adata, tf_names=tf_list, groupby="cell_type", batch_key="donor")
-
-# Perturb-seq fusion, per-cell TF activity, and in silico perturbation simulation
-res_p = Nomos().fit(adata, tf_names=tf_list, perturbation_key="guide", control_label="control")
-activity = res.cell_activity(adata)
-delta = res.simulate_perturbation({"SPI1": -2.0})
+result = nomos.fit(
+    X,                     # dense array, SciPy CSR/CSC matrix, or AnnData
+    tf_names=tf_names,
+    gene_names=gene_names,
+    batch_key=batch_ids,   # optional batch/donor covariate
+    device="auto",         # uses native CUDA GPU if present, else NumPy/SciPy CPU
+)
+edges = result.regulons(fdr=0.05)
 ```
 
-## What Is New in v2.6.0
+## Benchmark Performance (13 Open Benchmarks)
 
-- **2.27x faster across all 13 open benchmarks (6.22x faster than v2.2.0):** GPU `scatter_reduce_` active-column scanning, single-sort sparse-CSR nonzero Pass 1, deterministic float64 GPU CSR SpMV Fano-IRLS, segmented-cumsum quantile strata, single-pass Gram streaming up to 8,192 genes, GPU FP32 eigendecomposition/Cholesky with float64 iterative polish, and GPU `log_ndtr` cut 13-dataset fit wall time from 106.1 s in v2.5.0 (147.8 s in v2.4.0, 290.6 s in v2.2.0) to 46.7 s on a single NVIDIA L4 GPU (all 13 datasets faster, 1.33x to 2.95x each) at 1.32 GiB peak GPU VRAM.
-- **2.68x faster at 1,000,000 cells (3.86x faster than v2.2.0) + VRAM-aware multi-GPU CSR caching:** Paired same-matrix 1,000,000-cell scaling drops from 165.7 s in v2.5.0 (238.5 s in v2.2.0) to 61.8 s at the same memory footprint (1.77 GiB GPU VRAM and 7.28 GiB host RAM for both v2.5.0 and v2.6.0; 0 false calls), while whole-transcriptome 10k x 20,000 runs 2.17x faster (197.4 s to 91.2 s) with 1.49 GiB lower GPU VRAM (7.75 to 6.25 GiB) and 5k x 36,601 runs 1.41x faster (109.7 s to 77.9 s). A dynamic device-VRAM CSR budget holds <= 35M nonzeros on 24 GiB L4 GPUs while scaling up to 400M nonzeros in VRAM on >= 48 GiB H100/H200 GPUs.
-- **Zero-anchored median-centered Box-Cox with machine-precision per-column scale invariance:** Replacing the legacy Box-Cox shift with a smooth zero-anchored median-centered transform and per-column relative floors (`pmed = q_sc`) lifts 13-dataset mean EPR from 16.43 to 16.45 (+0.03, 95% CI -0.03 to +0.09; +4.57 over the best incumbent per dataset, 0 losses; DREAM4 Net 3 +0.26, Net 5 +0.27, BMMC +0.03), lifts mean direction accuracy from 0.746 to 0.747 (real-7 mean 0.699 across 30,424 links with 0 datasets below 0.50; simulated DREAM-6 mean 0.802 across 1,192 links), and reduces simultaneous 1e12/1e-9 per-column drift in the Box-Cox transform step to 2.93e-14 (with exact 0.0 global negation drift).
-- **R-squared continuous row-minimum companion in Channel D (zero new tuning constants):** Blending continuous `-r_min` with `cloglog(f_rmin)` by its exact derived R-squared variance weight cuts unseen-seed `per_cell_zscore` 0.5x false calls across 10 unseen seeds (818–827) from 15 to 4 (9/10 seeds at 0 FP, including seed 818: 2 to 0 and seed 826: 9 to 0), lifts main-seed 0.5x planted CLR recall from 29 to 30 of 36 at 0 FP (36/36 at 2.0x) and 5-seed unseen planted CLR recall from 167/180 (1 FP) to 171/180 (95.0% recall) at 0 FP, and reduces paired ultra-low 400-UMI false calls on CLR (123 to 112 at 0.5x; 544 to 471 at 2.0x) and per-cell z-score (2 to 0 at 2.0x).
-- **Full mean+variance multi-batch strata harmonization & exact single-TF sign-flip symmetry:** Upgrading batch-mean projection to full per-batch mean+variance harmonization keeps 10-batch heteroskedastic technical nulls at `w_multi = 0.0` (0 false calls at both N = 2,200 and N = 6,000; exact no-op at single batch), while exact bipolar single-TF sign-flip drift stays at 1.24e-14 off-row / 2.66e-15 flipped row.
+Evaluated on the same 13 open benchmarks against eight published incumbents (Pearson, Spearman, PORTIA, GENIE3, GRNBoost2, PIDC, ppcor, and CellOracleRidge). NOMOS v2.8.0 leads the best incumbent on **11 of 13** datasets in early precision ratio (11 wins, 2 ties, 0 losses; +4.57 mean margin).
 
-## 13 Open Benchmarks (Identical Single-GPU Harness)
+| Dataset | Best Incumbent EPR | v2.6.0 EPR | v2.8.0 EPR | v2.6.0 AUPRC Ratio | v2.8.0 AUPRC Ratio | v2.6.0 AUROC | v2.8.0 AUROC | v2.8.0 DirAcc |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| DREAM4 Net 1 | 13.10 (Pearson) | 17.26 | **17.26** | 13.32 | **13.32** | 0.793 | **0.793** | 0.827 |
+| DREAM4 Net 2 | 9.58 (Pearson) | 13.57 | **13.57** | 10.72 | **10.72** | 0.821 | **0.821** | 0.864 |
+| DREAM4 Net 3 | 16.14 (GENIE3) | 19.27 | **19.27** | 15.38 | **15.38** | 0.790 | **0.790** | 0.741 |
+| DREAM4 Net 4 | 15.34 (PORTIA) | 16.68 | **16.68** | 12.97 | **12.97** | 0.821 | **0.821** | 0.828 |
+| DREAM4 Net 5 | 15.15 (GENIE3) | 19.67 | **19.67** | 15.60 | **15.60** | 0.829 | **0.829** | 0.868 |
+| DREAM5 Net 1 (InSilico) | 27.95 (PORTIA) | 28.28 | **28.28** | 25.71 | **25.71** | 0.812 | **0.812** | 0.687 |
+| DREAM5 Net 3 (E. coli) | 14.06 (PORTIA) | 14.52 | **14.52** | 9.36 | **9.36** | 0.642 | **0.642** | 0.580 |
+| DREAM5 Net 4 (S. cerevisiae) | 3.69 (PORTIA) | 3.70 | **3.70** | 1.62 | **1.62** | 0.563 | **0.563** | 0.537 |
+| Frangieh 2021 (Melanoma) | 16.65 (CellOracleRidge) | 44.16 | **44.16** | 25.29 | **25.29** | 0.954 | **0.954** | 0.816 |
+| Jackson 2020 (Yeast scRNA) | 2.28 (CellOracleRidge) | 3.11 | **3.11** | 1.42 | **1.42** | 0.553 | **0.553** | 0.833 |
+| NeurIPS 2021 BMMC | 6.80 (ppcor) | 9.18 | **9.16** | 3.29 | **3.29** | 0.695 | **0.695** | 0.538 |
+| Papalexi 2021 (ECCITE-seq) | 8.53 (Pearson) | 13.72 | **13.72** | 11.57 | **11.57** | 0.941 | **0.941** | 0.778 |
+| Replogle 2022 (K562) | 5.19 (Pearson) | 10.79 | **10.79** | 6.27 | **6.27** | 0.825 | **0.825** | 0.809 |
+| **Mean (13 Open Benchmarks)** | **11.88** | **16.45** | **16.45** | **11.73** | **11.73** | **0.772** | **0.772** | **0.747** |
 
-Evaluated on one NVIDIA L4 GPU across all 13 open datasets against eight incumbents (GENIE3, GRNBoost2, PORTIA, PIDC, Pearson, Spearman, ppcor, CellOracle ridge) with identical gene/TF subsets and zero dataset tuning. The `Dir n` column reports the exact number of evaluated directed TF-TF links per dataset (30,424 across the 7 real datasets, 1,192 across the 6 simulated datasets, 31,616 total) so small-sample real direction accuracies (Jackson n = 6, Papalexi n = 9) can be interpreted alongside large-sample benchmarks (Replogle n = 27,607, BMMC n = 2,553).
+Across all 13 datasets, mean EPR is 16.4523 vs 16.4542 in v2.6.0 (-0.0019), mean direction accuracy is 0.7465 (above 0.50 on all 13 cohorts), mean within-regulator early precision rises from 54.96 to 55.00 (recovering v2.5.0's 9.18 on NeurIPS bone marrow from 8.63 in v2.6.0), mean within-regulator AUROC stays at 0.7817, mean within-target early precision stays at 19.1531, and mean within-target AUROC is 0.6848 vs 0.6849 in v2.6.0.
 
-| Benchmark | Best Incumbent (EPR) | v2.5.0 EPR | v2.6.0 EPR | v2.5.0 APR | v2.6.0 APR | v2.5.0 AUROC | v2.6.0 AUROC | v2.5.0 DirAcc | v2.6.0 DirAcc | Dir n | v2.5.0 Wall | v2.6.0 Wall |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| DREAM4 Net 1 | Pearson (13.10) | 17.26 | **17.26** | 13.35 | **13.32** | 0.794 | **0.793** | 0.821 | **0.827** | 162 | 1.7 s | **1.3 s** |
-| DREAM4 Net 2 | Pearson (9.58) | 13.57 | **13.57** | 10.70 | **10.72** | 0.822 | **0.821** | 0.860 | **0.864** | 235 | 0.4 s | **0.3 s** |
-| DREAM4 Net 3 | GENIE3 (16.14) | 19.01 | **19.27** | 15.32 | **15.38** | 0.789 | **0.790** | 0.751 | **0.741** | 189 | 0.4 s | **0.3 s** |
-| DREAM4 Net 4 | PORTIA (15.34) | 16.68 | **16.68** | 13.03 | **12.97** | 0.821 | **0.821** | 0.828 | **0.828** | 203 | 0.4 s | **0.3 s** |
-| DREAM4 Net 5 | GENIE3 (15.15) | 19.40 | **19.67** | 15.61 | **15.60** | 0.830 | **0.829** | 0.862 | **0.868** | 189 | 0.4 s | **0.3 s** |
-| DREAM5 Net 1 (in silico) | PORTIA (27.95) | 28.45 | **28.28** | 25.94 | **25.71** | 0.817 | **0.812** | 0.687 | **0.687** | 214 | 3.2 s | **1.9 s** |
-| DREAM5 Net 3 (E. coli) | PORTIA (14.06) | 14.52 | **14.52** | 9.32 | **9.36** | 0.642 | **0.642** | 0.580 | **0.580** | 88 | 3.9 s | **2.4 s** |
-| DREAM5 Net 4 (S. cerevisiae) | PORTIA (3.69) | 3.70 | **3.70** | 1.62 | **1.62** | 0.563 | **0.563** | 0.537 | **0.537** | 123 | 3.4 s | **2.3 s** |
-| Frangieh 2021 (melanoma CITE) | CellOracleRidge (16.65) | 44.16 | **44.16** | 25.29 | **25.29** | 0.954 | **0.954** | 0.816 | **0.816** | 38 | 9.7 s | **3.3 s** |
-| Jackson 2020 (yeast scRNA) | CellOracleRidge (2.28) | 3.11 | **3.11** | 1.42 | **1.42** | 0.553 | **0.553** | 0.833 | **0.833** | 6 | 17.0 s | **9.2 s** |
-| NeurIPS 2021 (BMMC) | ppcor (6.80) | 9.16 | **9.18** | 3.29 | **3.29** | 0.695 | **0.695** | 0.538 | **0.538** | 2,553 | 32.3 s | **12.5 s** |
-| Papalexi 2021 (THP-1 ECCITE) | Pearson (8.53) | 13.72 | **13.72** | 11.58 | **11.57** | 0.942 | **0.941** | 0.778 | **0.778** | 9 | 5.7 s | **2.2 s** |
-| Replogle 2022 (K562 Perturb-seq) | Pearson (5.19) | 10.79 | **10.79** | 6.27 | **6.27** | 0.825 | **0.825** | 0.809 | **0.809** | 27,607 | 27.6 s | **10.6 s** |
-| **13-Dataset Mean / Total** | 11.88 | 16.43 | **16.45** | 11.75 | **11.73** | 0.773 | **0.772** | 0.746 | **0.747** | 31,616 | 106.1 s | **46.7 s** |
+## Scaling, Memory, and Calibration
 
-Across all 13 datasets, v2.6.0 exceeds the best finishing incumbent on EPR on every dataset (11 wins, 2 within-2% ties, and 0 losses; +4.57 mean delta) and holds 9 wins, 2 within-2% ties, and 2 losses on AUPRC ratio while running 2.27x faster than v2.5.0 (6.22x faster than v2.2.0). The 95% confidence intervals of all four headline accuracy deltas versus v2.5.0 include zero (EPR +0.03, CI -0.03 to +0.09; AUPRC -0.02, CI -0.06 to +0.01; AUROC -0.0005, CI -0.0012 to +0.0001; direction +0.0004, CI -0.0020 to +0.0023); among all eight evaluated means, only within-regulator AUROC shifts outside its CI (-0.0006, 95% CI -0.0012 to -0.0001). Mean within-target EPR is 19.15 (v2.5.0: 19.19), mean within-regulator AUROC is 0.782 (v2.5.0: 0.782), and mean within-regulator EPR is 54.96 (v2.5.0: 55.05).
+![NOMOS Scaling and Calibration Plate](https://raw.githubusercontent.com/openevidence/nomos/main/figures/fig2_nomos_scaling_calibration.png)
 
-## Calibration, Stability, and Atlas Scaling
+### Matched GPU Comparison (Same NVIDIA L4 24 GB and L40S 48 GB Hosts)
 
-![nomos v2.6.0 Calibration and Scaling Plate](https://raw.githubusercontent.com/openevidence/nomos/main/figures/fig2_nomos_scaling_calibration.png)
+Every row compares live v2.6.0 (PyTorch GPU) and v2.8.0 (PyTorch-free native FP64 CUDA) in fresh subprocesses on the same GPU host, reporting host peak RAM (`VmHWM`), peak GPU VRAM (`nvidia-smi`), and their sum (using 1,024 MiB = 1 GiB).
 
-- **Zero false calls across all 17 core null guards:** 0 FP across 10x depth ramps and 50/50 3x arm thinning (raw counts, `normalize_total+log1p`, binary 0/1), equal-depth simplex-closure nulls, frozen Norman 11,855 DP-Poisson controls (3 seeds), role-swap nulls in both orders, 4k/10k/20k negative-binomial ladders, and wide 36,601-gene counts.
-- **Exact determinism, symmetry & permutation stability:** 0 flips across 5 random seeds and 0 flips under row or column shuffles on both Papalexi (`max |dW| = 1.00e-12` row shuffle, `1.94e-8` column shuffle) and DREAM5 Net 1 (15 calls, 13 true, FDP 0.133). Global negation error is 2.58e-14 on DREAM4 Net 1 and 1.02e-14 on centered Gaussian matrices; bipolar single-TF sign-flip drift is 1.24e-14 off-row / 2.66e-15 flipped row; simultaneous 1e12/1e-9 per-column drift in the Box-Cox transform step is 2.93e-14.
-- **Paired confounder & shared-program parity:** On the verbatim hidden-factor and shared-program stress suites, v2.6.0 achieves 0/69 FP across overdispersed NB, gene-shuffled, and bursty nulls, 0/125 FP across broad single-factor confounders, 0/12 FP across dense K = 3, 6, 12, 24 shared programs (down from 2/12 in v2.5.0 at K = 24), and 8/8 TP (0 FP) under 20% UMI closure. All 98 unit and regression tests pass.
-- **Paired same-matrix 1-million-cell & whole-transcriptome scaling (NVIDIA L4 GPU, fresh subprocesses, identical matrices):**
-
-| Scale Point (Paired Same Matrix) | v2.5.0 Wall (s) | v2.6.0 Wall (s) | v2.5.0 / v2.6.0 VRAM (GiB) | v2.5.0 / v2.6.0 Host RAM (GiB) | v2.6.0 Null Calls |
+| Benchmark (GPU) | v2.6.0 Host / VRAM / Combined (MiB) | v2.8.0 Host / VRAM / Combined (MiB) | Combined Saved | v2.6.0 Fit / Proc (s) | v2.8.0 Fit / Proc (s) |
 |---|---:|---:|---:|---:|---:|
-| N = 10k x 2,000 (150 TFs, K=6, 12.3% dens) | 10.3 | **5.6** | 0.61 / 0.64 | 4.76 / **4.69** | 0 |
-| N = 50k x 2,000 (150 TFs, K=6, 12.3% dens) | 16.4 | **7.6** | 0.75 / 0.78 | 4.98 / **4.98** | 0 |
-| N = 250k x 2,000 (150 TFs, K=6, 12.3% dens) | 48.7 | **20.0** | 0.73 / 0.73 | 5.48 / **5.42** | 0 |
-| N = 1,000k x 2,000 (150 TFs, K=6, 12.3% dens) | 165.7 | **61.8** | 1.77 / 1.77 | 7.28 / **7.28** | 0 |
-| N = 5k x 36,601 (1,600 TFs, log1p) | 109.7 | **77.9** | 7.89 / 7.89 | 12.34 / 12.36 | 0 |
-| N = 10k x 20,000 (1,600 TFs, raw) | 197.4 | **91.2** | 7.75 / **6.25** | 8.92 / **8.85** | 0 |
+| DREAM4 Net 1 (L4 cold start) | 4,564 / 277 / 4,841 | **707 / 229 / 936** | **5.17x less** | 2.02 / 12.73 | **0.53 / 4.41** |
+| DREAM5 Net 1 (L4) | 4,794 / 731 / 5,525 | **776 / 453 / 1,229** | **4.50x less** | 3.55 / 10.49 | **2.20 / 5.78** |
+| NeurIPS BMMC 69k (L4) | 13,950 / 2,113 / 16,063 | **10,839 / 1,765 / 12,604** | **-3.38 GiB** | 16.51 / 93.26 | **17.83 / 84.67** |
+| Frangieh 218k (L4) | 14,890 / 1,255 / 16,145 | **11,792 / 1,125 / 12,917** | **-3.15 GiB** | 5.30 / 54.25 | **4.73 / 49.58** |
+| 100k x 2,000 (L4) | 5,170 / 1,175 / 6,345 | **1,897 / 1,283 / 3,180** | **2.00x less** | 11.95 / 26.35 | **7.33 / 16.64** |
+| 1,000,000 x 2,000 (L4) | 9,286 / 2,357 / 11,643 | **6,136 / 1,379 / 7,515** | **-4.03 GiB** | 59.00 / 149.80 | **59.33 / 147.88** |
+| 5,000 x 36,601 wide (L4) | 8,238 / 10,209 / 18,447 | **6,068 / 6,147 / 12,215** | **-6.09 GiB** | 42.86 / 54.96 | **124.37 / 132.73** |
+| 1,000,000 x 2,000 (L40S) | 9,289 / 2,611 / 11,900 | **6,136 / 1,653 / 7,789** | **-4.01 GiB** | 24.07 / 77.81 | **23.46 / 72.88** |
 
-## Norman 2019 Perturbation Prediction (Paired Same-Matrix Comparison)
+When all 13 open benchmarks run sequentially inside one L4 subprocess per version, combined peak memory falls by 4.78 GiB (56,212 to 51,322 MiB; VRAM 2,452 to 1,988 MiB) while total fit time moves from 56.62 s to 58.14 s (+2.7%): DREAM4, DREAM5 Net 1, DREAM5 Net 4, Papalexi, and Replogle (12.78 to 10.52 s) run faster, while four full-FP64 fits run slower (Jackson 10.90 to 14.83 s [+36%], NeurIPS bone marrow 15.09 to 17.23 s [+14%], E. coli 2.71 to 2.96 s [+9%], and Frangieh 4.04 to 4.21 s [+4%]).
 
-Evaluated apples-to-apples on the identical Norman et al. (2019) CRISPRa K562 matrix (11,855 control cells, 102 single perturbations, 129 held-out double perturbations, top 2,085 variable genes + perturbed TFs) in the same NVIDIA L4 container. On these exact same 129 held-out doubles and 2,085 genes, the empirical additive single-effect baseline (`delta_A + delta_B`) achieves mean double Pearson r = 0.886, which provides an upper-reference anchor because it sums observed single-guide effects directly without imposing a graph model.
+### Matched CPU Comparison (Same 16-vCPU AMD EPYC c3d Nodes)
 
-| Setting | v2.5.0 Single r | v2.6.0 Single r | v2.5.0 Held-Out Double r | v2.6.0 Held-Out Double r | v2.5.0 Wall (s) | v2.6.0 Wall (s) |
+Every row compares v2.6.0 (PyTorch CPU) against v2.8.0 (PyTorch-free NumPy/SciPy CPU, with PyTorch import blocked) on identical 16-vCPU nodes. Start-to-finish speedups range from 2.04x to 3.14x, and fit-alone speedups range from 1.22x to 3.66x.
+
+| Cohort (16-vCPU CPU) | Shape (cells x genes) | v2.6.0 Peak RAM (MiB) | v2.8.0 Peak RAM (MiB) | v2.6.0 Total / Fit (s) | v2.8.0 Total / Fit (s) | Speedup (Total / Fit) |
 |---|---:|---:|---:|---:|---:|---:|
-| Controls only, log1p(CP10k) | 0.196 | **0.196** | 0.239 | **0.239** | 5.9 | **3.0** |
-| Controls + singles, log1p(CP10k), FDR off | 0.921 | **0.921** | 0.803 | **0.803** | 9.1 | **7.2** |
-| Controls + singles, raw counts (log-scale target eval), FDR off | 0.432 | **0.432** | 0.410 | **0.410** | 10.8 | **8.7** |
-| Controls + singles, log1p(CP10k), FDR on | 0.921 | **0.921** | 0.803 | **0.803** | 163.2 | **162.7** |
-| Matched additive baseline (`delta_A + delta_B`) | — | — | 0.886 | 0.886 | — | — |
+| DREAM4 Net 1 | 100 x 100 | 361.4 | **151.6** | 1.83 / 0.10 | **0.64 / 0.06** | **2.86x / 1.67x** |
+| DREAM5 Net 1 | 805 x 1,643 | 761.4 | **372.9** | 12.87 / 4.10 | **5.65 / 3.13** | **2.28x / 1.31x** |
+| DREAM5 Net 3 | 805 x 4,511 | 1,610.9 | **755.6** | 25.03 / 10.84 | **11.58 / 8.92** | **2.16x / 1.22x** |
+| Papalexi 2021 (HVG) | 20,729 x 2,000 | 2,532.5 | **1,826.9** | 51.14 / 36.17 | **22.41 / 18.23** | **2.28x / 1.98x** |
+| Norman 2019 (HVG) | 111,445 x 2,000 | 8,738.4 | **8,551.4** | 173.95 / 128.96 | **85.28 / 73.85** | **2.04x / 1.75x** |
+| Frangieh 2021 (HVG) | 218,331 x 2,000 | 17,475.1 | **17,286.6** | 341.71 / 240.22 | **158.49 / 137.23** | **2.16x / 1.75x** |
+| Synthetic 10k | 10,000 x 2,000 | 1,455.9 | **577.2** | 25.51 / 23.25 | **9.06 / 7.89** | **2.82x / 2.95x** |
+| Synthetic 150k | 150,000 x 2,000 | 1,865.0 | **1,422.4** | 139.94 / 129.71 | **44.62 / 35.40** | **3.14x / 3.66x** |
 
-With `compute_fdr=True`, both v2.5.0 and v2.6.0 call the exact same 12,106 edges on this 2,085-gene matrix, while v2.6.0 runs faster across all four settings (1.95x faster on controls-only, 1.25x faster on controls+singles).
+### Null Calibration and Perturbation Simulation
 
-## Honest Limitations and Known Tradeoffs
+- **All 17 core GPU null checks return 0 false discoveries:** 10x sequencing-depth ramps on raw counts, `normalize_total+log1p`, and binary `0/1` data; 3x binomial thinning; equal-depth multinomial simplex (49.2% to 49.4% negative); Norman depth-preserving Poisson null (0 of 65,940 across 3 seeds); row and column permutation invariance (0 flips, max weight drift <= 9.9e-13); 5-seed determinism (0 flips, Jaccard 1.0 on Papalexi and `[15]*5` on DREAM5 Net 1); role-swap nulls (0/10 in both directions); and negative-binomial scaling ladders up to 36,601 genes (0 of 3,660,000). On CPU, the synthetic null suite (10x depth ramps on raw/log1p/binary, simplex, 10-batch NB, 5-seed, 3-size Gaussian, and permutation <= 7.33e-15), 10k/150k CPU null scaling runs (0 calls), and all 13 open benchmarks (0 CPU-vs-GPU discovery flips) match GPU calibration identically.
+- **Norman 2019 combinatorial perturbation prediction (2,074 genes, 102 singles, 129 held-out doubles):** When fit with `perturbation_key` on control + single-perturbation cells, both v2.6.0 and v2.8.0 achieve identical held-out double correlation of **0.8989** across all genes and **0.9512** on the top 20 changed genes (identical 7,941 discovery count); controls-only achieves 0.3051 / 0.3285 (16 discoveries). On this exact split, a simple additive sum-of-singles baseline scores **0.9128** / **0.9597**, still ahead of linear network propagation.
+- **Test coverage without PyTorch:** On a clean NVIDIA L4 environment with neither PyTorch nor NVRTC installed (`LC_ALL=C PYTHONUTF8=0`), 186 tests pass and 0 fail (20 PyTorch-interoperability tests skip cleanly).
 
-- **Observational vs. interventional identifiability:** Observational e-BH q-values test conditional association under stated identifiability assumptions (no rotational-twin unmeasured confounders that are observationally indistinguishable from a causal graph). Supply `perturbation_key` whenever interventional data are available.
-- **Perturb-seq per-target regulator ranking (`wT_AUROC`) & small per-dataset shifts:** While v2.6.0 holds all-time high global EPR (16.45), global direction accuracy (0.747), and 2.27x faster Open-13 speed, per-target regulator AUROC on Perturb-seq remains near chance (Frangieh 0.494 vs. best incumbent PIDC 0.529; Replogle 0.491 vs. PIDC 0.514; Papalexi 0.561 vs. GRNBoost2 0.586; BMMC 0.569 vs. PIDC 0.607; 13-dataset mean 0.685). Minor shifts versus v2.5.0 appear on DREAM5 Net 1 (EPR 28.45 to 28.28, AUPRC 25.94 to 25.71, AUROC 0.817 to 0.812), DREAM4 Net 3 direction (0.751 to 0.741), Papalexi EPR (unchanged vs. v2.5.0 at 13.72; -0.15 vs. v2.4.0 while Papalexi AUPRC is +0.19 higher at 11.57 vs. 11.39), and BMMC within-regulator EPR (9.18 to 8.63 from GPU FP32 eigendecomposition on 3,522-gene Grams, still +65% above v2.4.0's 5.24 and +17% above v2.2.0's 7.37).
-- **Zero-crossing full-fit continuity:** While the Box-Cox transform step is smooth across zero and invariant to 1e12/1e-9 per-column scaling (2.93e-14), flipping every entry of row 0 in a nonnegative matrix from +1e-6 to -1e-6 shifts full-fit weights by 2.3% (relative L2 diff 0.0233) due to the smooth exposure-link transition between nonnegative counts and signed matrices.
-- **Signed perturbation depth limits (unseen seeds & ultra-low 400 UMI):** R-squared continuous `-r_min` in Channel D achieves 0/24 FP across standard 2,000-UMI signed arm-depth nulls, 0/40 FP across 10 unseen seeds on CLR and row-centered log1p, 9/10 unseen seeds at 0 FP on per-cell z-score 0.5x (cutting total FPs from 15 to 4; only seed 825 remains with 4 calls at both 0.5x and 2.0x where a knocked-out TF carries 1.81% of total cell UMI, causing per-cell z-score denominator closure rather than depth bias), 30/36 TP at 0 FP on main-seed 0.5x planted CLR (36/36 at 2.0x), and 171/180 (95.0%) recall at 0 FP across 5 unseen planted CLR seeds. Under extreme 400-UMI depth depletion on this paired seed (a separate RNG draw from the v2.5.0 release notes' earlier 234/32/68/512 draw), v2.5.0 gave 123/0/0 at 0.5x and 544/0/2 at 2.0x for CLR / row-centered / per-cell z-score, while v2.6.0 improves to 112/0/0 and 471/0/0 (row-centered was already 0 on this seed, per-cell z-score drops 2 to 0, and Pearson residuals stay 0/0). Raw counts or `log1p(CP10k)` remain recommended for perturbation-mode FDR at very low UMI depth.
-- **Narrow confounders, sparse programs, & single-TF regulon ceiling:** On the verbatim 1-TF + k-target narrow-factor test, broad factors (>= 20% of genes) give 0 FP while narrow factors (<= 18% of genes) give 5 to 145 calls on CP10k/log1p (0 on raw counts for k >= 30). Small Gaussian modules give k = 3, 5, 8, 15 -> 2, 4, 5, 6 calls (0 for k >= 30), sparse programs give 13, 0, 0, 7 calls (identical to v2.4.0 and v2.5.0), and dense single-TF Gaussian regulons recover 8/8, 20/20, and 1/40 TP at 0 FP before dropping to 0/60 and 0/120.
-- **One remaining open sensitive constant:** Retiring both pleiotropy scaling 9.0 (v2.4.0) and the legacy 36.0 squared atlas threshold (v2.5.0) leaves 1 open constant (`ev_col_shrink_16` in `_evidence.py`, kept to preserve 0 FP on `T = 2, 3` confounders). The single new v2.6.0 smooth Box-Cox literal (`delta_u = 1e-3`) was swept at 0.5x and 2.0x across all 13 open datasets and is completely flat (-0.008% to +0.016% mean EPR shift; <= 0.12% max single-dataset shift; 0.000 pp real-7 direction shift).
+## Known Limitations
 
-<details>
-<summary>Observational FDR counts across all 13 open datasets and architecture overview</summary>
+- **Full-FP64 GPU runtime on wide and select large matrices:** On very wide matrices (`5,000 x 36,601`), v2.8.0 cuts peak GPU VRAM by 3.97 GiB (9.97 to 6.00 GiB, -6.09 GiB combined) by running exact FP64 streaming instead of v2.6.0's FP32 fallback, increasing L4 fit time from 42.86 s to 124.37 s. In sequential Open-13 L4 runs, four cohorts are also slower under full FP64 (Jackson +36%, NeurIPS bone marrow +14%, E. coli +9%, Frangieh +4%).
+- **Per-target AUROC on single-cell cohorts:** NOMOS leads overall early precision on 11 of 13 benchmarks, but per-target AUROC trails the best single-target incumbent on all five single-cell datasets (Frangieh 0.4935 vs PIDC 0.5295, Jackson 0.5460 vs CellOracleRidge 0.5555, BMMC 0.5693 vs PIDC 0.6075, Papalexi 0.5612 vs GRNBoost2 0.5856, Replogle 0.4906 vs PIDC 0.5135).
+- **Hidden confounders and dense regulons:** Narrow latent factors affecting 5 to 147 genes can still trigger up to 145 false discoveries on normalized matrices (0 on raw counts for `k >= 30`), sparse programs yield 13 and 7 false calls at `K=6, f=10` and `K=12, f=30`, 24 dense shared programs yield `[1, 1, 0]` across 3 seeds, and true dense regulons of 40 or more targets are mostly absorbed by latent deflation (1 of 40, 0 of 60, 0 of 120).
+- **Extreme low-UMI CLR and binary depth ramps:** Signed CLR transforms at very low depth (400 UMI/cell) still produce 112 to 471 false calls (0 on Pearson, row-centered, and per-cell z-score transforms at 400 UMI, and 0 of 24 at 2,000 UMI). A 10x sequencing-depth ramp on binary `0/1` data produces 0 false discoveries but still lowers edge-ranking power compared with count matrices.
+- **Reference completeness and additive perturbation baselines:** Observed false discovery proportions on real single-cell datasets (0.71 to 0.92 against curated ChIP/Perturb-seq subsets) reflect incomplete biological references as well as indirect effects, and simple additive sums of observed single-perturbation profiles (0.9128) remain ahead of network-propagated predictions (0.8989) on Norman 2019 doubles.
 
-- **Observational e-BH calls (v2.5.0 -> v2.6.0, FDP):** DREAM5 Net 1 15 (0.133) -> 15 (0.133), *E. coli* 3 (0.667) -> 3 (0.667), NeurIPS BMMC 26 (0.923) -> 26 (0.923), Replogle 26 (0.808) -> 26 (0.808), Frangieh 7 (0.714) -> 7 (0.714), Papalexi 0 -> 0, Jackson 0 -> 0, DREAM4 Nets 1–5 0 -> 0, DREAM5 *S. cerevisiae* 0 -> 0.
-- **Architecture (4 modules):** Exposure-link inversion, GPU `scatter_reduce_` active-column scan, single-sort sparse-CSR Pass 1, deterministic GPU CSR SpMV Fano-IRLS with VRAM-aware caching, segmented-cumsum quantile strata, and mean+variance batch harmonization (`_measurement.py`); non-underflowing regulator-neutral angular posterior, Wiener column specificity, Wick's theorem kurtosis, zero-anchored median-centered Box-Cox/knockout with per-column scale invariance, GPU FP32 eigendecomposition/Cholesky with float64 polish, and unified causal directionality (`_response.py`); deterministic Pearl partial-correlation e-BH with GPU `log_ndtr` and 4-channel depth-stratified perturbation e-values with R-squared continuous row-minimum companion (`_evidence.py`); unified AnnData/NumPy/SciPy API (`api.py`).
+## Citation and License
 
-</details>
-
-## Citation
-
-If you use `nomos`, please cite `CITATION.cff` in this repository.
-
-## License
-
-MIT License. Copyright (c) 2026 Alexander Tarashansky, OpenEvidence.
+MIT License. Copyright (c) 2026 Alexander Tarashansky, OpenEvidence. See [CITATION.cff](https://raw.githubusercontent.com/openevidence/nomos/main/CITATION.cff) and [CHANGELOG.md](https://raw.githubusercontent.com/openevidence/nomos/main/CHANGELOG.md).

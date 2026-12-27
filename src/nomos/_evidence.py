@@ -7,12 +7,19 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy import sparse
 from scipy.special import log_ndtr, ndtri
-import torch
-from ._response import _fast_eigh, _krylov_non_tf_spikes, schur_cate_partial_from_rep
+from typing import TYPE_CHECKING
+
+from ._backend import CPU, is_native, is_native_cuda, ops_for, resolve_device, session, work_dtype
+
+if TYPE_CHECKING:
+    import torch
+from ._response import _fast_eigh, _leading_eigh, _krylov_non_tf_spikes, schur_cate_partial_from_rep
 
 
 def _det_median(x: torch.Tensor, dim: int = -1, keepdim: bool = False) -> torch.Tensor:
     """Deterministic median across CPU and CUDA backends."""
+    if x.device is CPU:
+        return ops_for(x).median(x, dim, keepdim)
     if x.ndim == 1 and dim in (-1, 0):
         xs = x.sort().values
         n = xs.numel()
@@ -61,6 +68,29 @@ def qvalues(evalues: np.ndarray, included: np.ndarray) -> np.ndarray:
     return out
 
 
+def _bounded_partial(x, included=None):
+    """Bound the Fisher-transform input in place on its owning device."""
+    if getattr(x, 'native', False):
+        x.clamp_(-0.999999, 0.999999)
+        if included is not None:
+            x.masked_fill_(~ops_for(x).as_tensor(included, device=x.device), 0.0)
+        return x
+    y = np.clip(x.cpu().numpy(), -0.999999, 0.999999)
+    return np.where(included, y, 0.0) if included is not None else y
+
+
+def _agree(current, unmasked, observed):
+    """A minimum magnitude over channels, with sign agreement tested separately."""
+    xp = ops_for(current) if getattr(current, 'native', False) else np
+    raw = abs(observed)
+    if xp is np:
+        raw = raw.astype(unmasked.dtype, copy=False)
+    pooled = xp.minimum(unmasked, raw)
+    same = (current * observed) > 0.0
+    value = xp.where(same, xp.sign(current) * xp.minimum(abs(current), abs(observed)), 0.0)
+    return value, pooled
+
+
 def _masked_tf_partial_from_blocks(
     g_tt: torch.Tensor,
     c_tg: torch.Tensor,
@@ -70,6 +100,7 @@ def _masked_tf_partial_from_blocks(
     included_np: np.ndarray,
 ) -> Tuple[np.ndarray, float]:
     """Regulator-subspace partial correlation with strict column-wise mask isolation."""
+    torch = ops_for(g_tt)
     dev = g_tt.device
     t, g = c_tg.shape
     d_t = torch.diagonal(g_tt).clamp_min(1e-8).sqrt()
@@ -80,8 +111,7 @@ def _masked_tf_partial_from_blocks(
         pcorr = r_tg.clone()
         if t == 1:
             pcorr[0, tf_t[0]] = 0.0
-        p_np = np.clip(pcorr.cpu().numpy(), -0.999999, 0.999999)
-        return np.where(included_np, p_np, 0.0), 0.0
+        return _bounded_partial(pcorr, included_np), 0.0
 
     expected_unmasked = np.ones((t, g), dtype=bool)
     tf_cpu = tf_t.cpu().numpy()
@@ -89,7 +119,7 @@ def _masked_tf_partial_from_blocks(
 
     lam_full = float(t) / float(max(n_obs + t, 1))
     is_unmasked = np.array_equal(included_np, expected_unmasked)
-    use_f32_m = (dev.type == "cuda") and (t > 512)
+    use_f32_m = work_dtype(torch)==torch.float32 and (dev.type == "cuda") and (t > 512)
     if use_f32_m:
         a_f = (1.0 - lam_full) * r_tt.float() + lam_full * torch.eye(t, dtype=torch.float32, device=dev)
         chol_t, info_c = torch.linalg.cholesky_ex(a_f)
@@ -104,13 +134,18 @@ def _masked_tf_partial_from_blocks(
                 p_tt = -th_tt / torch.sqrt(dt[:, None] * dt[None, :])
                 p_tt.fill_diagonal_(0.0)
                 pcorr[:, tf_t] = p_tt
-                return np.clip(pcorr.cpu().numpy(), -0.999999, 0.999999), df_tf
+                return _bounded_partial(pcorr), df_tf
             del th_tt
         a_tt = a_f
     else:
         a_tt = (1.0 - lam_full) * r_tt + lam_full * torch.eye(t, dtype=torch.float64, device=dev)
-        chol_t, info_c = torch.linalg.cholesky_ex(a_tt)
+        use_fast = is_native(dev) and is_unmasked
+        chol_t, info_c = torch.inverse_cholesky(a_tt) if use_fast else torch.linalg.cholesky_ex(a_tt)
         if int(info_c.item()) == 0:
+            if use_fast:
+                pc, diag = torch.inverse_partial(chol_t, r_tg, tf_t, 1.0 - lam_full)
+                df = max(0.0, float(t) - lam_full * float(diag.sum().item()))
+                return _bounded_partial(pc), df
             th_tt = torch.cholesky_inverse(chol_t)
             df_tf = max(0.0, float(t) - lam_full * float(torch.diagonal(th_tt).sum().item()))
             if is_unmasked:
@@ -121,7 +156,7 @@ def _masked_tf_partial_from_blocks(
                 p_tt = -th_tt / torch.sqrt(dt[:, None] * dt[None, :])
                 p_tt.fill_diagonal_(0.0)
                 pcorr[:, tf_t] = p_tt
-                return np.clip(pcorr.cpu().numpy(), -0.999999, 0.999999), df_tf
+                return _bounded_partial(pcorr), df_tf
             del th_tt
     if int(info_c.item()) != 0:
         ev_t, v_t = _fast_eigh(r_tt)
@@ -136,7 +171,7 @@ def _masked_tf_partial_from_blocks(
             p_tt = -th_tt / torch.sqrt(dt[:, None] * dt[None, :])
             p_tt.fill_diagonal_(0.0)
             pcorr[:, tf_t] = p_tt
-            return np.clip(pcorr.cpu().numpy(), -0.999999, 0.999999), df_tf
+            return _bounded_partial(pcorr), df_tf
     del a_tt, chol_t
 
     uniq_patterns, inv_grp = np.unique(included_np, axis=1, return_inverse=True)
@@ -163,8 +198,7 @@ def _masked_tf_partial_from_blocks(
         p_s = b_s / torch.sqrt(sig2_s[None, :] * dt_s[:, None] + b_s.square())
         p_out[al_t[:, None], cols[None, :]] = p_s
 
-    p_np = np.clip(p_out.cpu().numpy(), -0.999999, 0.999999)
-    return np.where(included_np, p_np, 0.0), df_tf
+    return _bounded_partial(p_out, included_np), df_tf
 
 
 def _unified_whitened_pearl_channel(
@@ -178,6 +212,7 @@ def _unified_whitened_pearl_channel(
     e_rel: Optional[torch.Tensor] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float, float]:
     """Unified Pearl and Schur CATE-RR deconfounded partial correlation across all dimensions."""
+    torch = ops_for(device)
     g = int(obj_cpu.shape[1])
     non_tf = torch.ones(g, dtype=torch.bool, device=device)
     non_tf[tf_t] = False
@@ -188,41 +223,46 @@ def _unified_whitened_pearl_channel(
         tf_c = tf_t.cpu() if obj_cpu.device.type == "cpu" else tf_t
         g_tt = obj_cpu[tf_c][:, tf_c].to(device=device, dtype=torch.float64)
         c_tg = obj_cpu[tf_c, :].to(device=device, dtype=torch.float64)
-        d_all = torch.diagonal(obj_cpu).to(device=device, dtype=torch.float64).clamp_min(1e-8)
+        d_all = torch.diagonal(obj_cpu).to(device=device, dtype=torch.float64)
         z_dev = None
     elif obj_cpu.device.type == "cpu" and obj_cpu.numel() > 15_000_000:
         z_dev = None
         tf_c = tf_t.cpu()
-        ztf_f = obj_cpu[:, tf_c].to(device=device, dtype=torch.float32)
+        ztf_f = obj_cpu[:, tf_c].to(device=device, dtype=work_dtype(torch))
         g_tt = (ztf_f.T @ ztf_f).double()
         c_tg = torch.zeros((int(tf_t.numel()), g), dtype=torch.float64, device=device)
         d_all = torch.zeros(g, dtype=torch.float64, device=device)
         for j0 in range(0, g, 4096):
             j1 = min(g, j0 + 4096)
-            zb = obj_cpu[:, j0:j1].to(device=device, dtype=torch.float32)
+            zb = obj_cpu[:, j0:j1].to(device=device, dtype=work_dtype(torch))
             c_tg[:, j0:j1] = (ztf_f.T @ zb).double()
             d_all[j0:j1] = zb.square().sum(dim=0, dtype=torch.float64)
             del zb
-        d_all = d_all.clamp_min(1e-8)
+
         del ztf_f
     else:
         z_dev = obj_cpu.to(device)
         if z_dev.numel() > 25_000_000:
-            ztf_f = z_dev[:, tf_t].float()
+            ztf_f = z_dev[:, tf_t].to(work_dtype(torch))
             g_tt = (ztf_f.T @ ztf_f).double()
-            c_tg = (ztf_f.T @ z_dev.float()).double()
-            d_all = z_dev.float().square().sum(dim=0, dtype=torch.float64).clamp_min(1e-8)
+            c_tg = (ztf_f.T @ z_dev.to(work_dtype(torch))).double()
+            d_all = z_dev.to(work_dtype(torch)).square().sum(dim=0, dtype=torch.float64)
             del ztf_f
         else:
             z_tf = z_dev[:, tf_t].double()
             g_tt = z_tf.T @ z_tf
             c_tg = z_tf.T @ z_dev.double()
-            d_all = z_dev.double().square().sum(dim=0).clamp_min(1e-8)
+            d_all = z_dev.double().square().sum(dim=0)
             del z_tf
 
+    # All columns are active on the calibration view. Reuse the exact
+    # diagonals and regulator rows before numerical variance floors.
+    raw_diag = d_all
+    d_all = d_all.clamp_min(1e-8)
+    eig_tt = None
     p_tf, df_tf0 = _masked_tf_partial_from_blocks(g_tt, c_tg, d_all, n_obs, tf_t, included_np)
-    dt_unm = np.float32 if (int(tf_t.numel()) * g) > 8_000_000 else np.float64
-    p_unm = np.abs(p_tf).astype(dt_unm, copy=True)
+    dt_unm = np.float32 if work_dtype(torch)==torch.float32 and device is not CPU and (int(tf_t.numel()) * g) > 8_000_000 else np.float64
+    p_unm = abs(p_tf) if is_native_cuda(device) else np.abs(p_tf).astype(dt_unm, copy=True)
     p_dec = p_tf
     df_tf = df_tf0
     df_conf = 0.0
@@ -238,27 +278,26 @@ def _unified_whitened_pearl_channel(
             kd = torch.zeros((m_dual, m_dual), dtype=torch.float64, device=device)
             for j0 in range(0, gn, 4096):
                 j1 = min(gn, j0 + 4096)
-                zb = obj_cpu[:, ntf_c[j0:j1]].to(device=device, dtype=torch.float32)
+                zb = obj_cpu[:, ntf_c[j0:j1]].to(device=device, dtype=work_dtype(torch))
                 kd.add_((zb @ zb.T).double())
                 del zb
             kd = 0.5 * (kd + kd.T)
-            ev_d, u_d = _fast_eigh(kd)
+            ev_d, u_d, median_ev = _leading_eigh(kd, 96, min(n_obs, gn))
             ev_n = ev_d.clamp_min(0.0).flip(0)
             u_n = u_d.flip(1)
             ms = min(n_obs, gn)
             bmp = float(ms) / float(max(n_obs, gn))
             om = 0.56 * (bmp ** 3) - 0.95 * (bmp ** 2) + 1.82 * bmp + 1.43
-            ev_top = ev_n[:ms] if ev_n.numel() >= ms else torch.cat([ev_n, torch.zeros(ms - ev_n.numel(), device=device, dtype=torch.float64)])
-            tau2 = (om * om) * max(float(_det_median(ev_top).item()), 1e-8)
+            tau2 = (om * om) * max(median_ev, 1e-8)
             k_max = min(96, gn // 2, max(1, n_obs // 10))
             ks = min(int((ev_n[:ms] > tau2).sum().item()), k_max)
             if ks > 0:
                 sk = ev_n[:ks].clamp_min(1e-12).sqrt()
                 ut_z = torch.zeros((ks, g), dtype=torch.float64, device=device)
-                uf_sel = u_n[:, :ks].float()
+                uf_sel = u_n[:, :ks].to(work_dtype(torch))
                 for j0 in range(0, g, 4096):
                     j1 = min(g, j0 + 4096)
-                    zb = obj_cpu[:, j0:j1].to(device=device, dtype=torch.float32)
+                    zb = obj_cpu[:, j0:j1].to(device=device, dtype=work_dtype(torch))
                     ut_z[:, j0:j1] = (uf_sel.T @ zb).double()
                     del zb
                 del uf_sel
@@ -270,16 +309,15 @@ def _unified_whitened_pearl_channel(
             z_ntf = z_dev[:, ntf_idx]
             m_dual = int(z_ntf.shape[0])
             if m_dual < gn:
-                kd = (z_ntf.float() @ z_ntf.float().T).double() if (m_dual * gn > 15_000_000) else (z_ntf.double() @ z_ntf.double().T)
+                kd = (z_ntf.to(work_dtype(torch)) @ z_ntf.to(work_dtype(torch)).T).double() if (m_dual * gn > 15_000_000) else (z_ntf.double() @ z_ntf.double().T)
                 kd = 0.5 * (kd + kd.T)
-                ev_d, u_d = _fast_eigh(kd)
+                ev_d, u_d, median_ev = _leading_eigh(kd, 96, min(n_obs, gn))
                 ev_n = ev_d.clamp_min(0.0).flip(0)
                 u_n = u_d.flip(1)
                 ms = min(n_obs, gn)
                 bmp = float(ms) / float(max(n_obs, gn))
                 om = 0.56 * (bmp ** 3) - 0.95 * (bmp ** 2) + 1.82 * bmp + 1.43
-                ev_top = ev_n[:ms] if ev_n.numel() >= ms else torch.cat([ev_n, torch.zeros(ms - ev_n.numel(), device=device, dtype=torch.float64)])
-                tau2 = (om * om) * max(float(_det_median(ev_top).item()), 1e-8)
+                tau2 = (om * om) * max(median_ev, 1e-8)
                 k_max = min(96, gn // 2, max(1, n_obs // 10))
                 ks = min(int((ev_n[:ms] > tau2).sum().item()), k_max)
                 if ks > 0:
@@ -305,11 +343,13 @@ def _unified_whitened_pearl_channel(
             ut_tf = ut_z[:, tf_t]
             g_sym_t = 0.5 * (g_tt + g_tt.T)
             if device.type == "cuda" and int(g_sym_t.shape[0]) > 256:
-                ev_f, v_f = torch.linalg.eigh(g_sym_t.float())
+                ev_f, v_f = torch.linalg.eigh(g_sym_t.to(work_dtype(torch)))
                 ev_rt, v_rt = ev_f.double(), v_f.double()
                 del ev_f, v_f
             else:
                 ev_rt, v_rt = _fast_eigh(g_sym_t)
+            if is_native(device):
+                eig_tt = ev_rt, v_rt
             inv_rt = torch.where(ev_rt > 1e-6, 1.0 / ev_rt.clamp_min(1e-6), 0.0)
             r2_tf = (((ut_tf @ v_rt).square()) * inv_rt[None, :]).sum(dim=1).clamp(0.0, 1.0)
             psi = (1.0 - r2_tf).square()
@@ -320,20 +360,18 @@ def _unified_whitened_pearl_channel(
             c_tg_dec = c_tg - (ut_tf.T * sh[None, :]) @ ut_z
             d_all_dec = (d_all - (sh[:, None] * ut_z.square()).sum(dim=0)).clamp_min(1e-8)
             p_d, df_tf1 = _masked_tf_partial_from_blocks(g_tt_dec, c_tg_dec, d_all_dec, n_obs, tf_t, included_np)
-            np.minimum(p_unm, np.abs(p_d).astype(dt_unm, copy=False), out=p_unm)
-            same_d = (p_tf * p_d) > 0.0
-            p_dec = np.where(same_d, np.sign(p_tf) * np.minimum(np.abs(p_tf), np.abs(p_d)), 0.0)
+            p_dec, p_unm = _agree(p_tf, p_unm, p_d)
             df_tf = max(df_tf0, df_tf1)
-        del ut_z
+            del g_tt_dec, c_tg_dec, d_all_dec, p_d
+        del ut_z, p_tf
 
         # Intersect with Schur CATE-RR partial correlation (removes dense latent confounders even when r2_tf -> 1):
         rep_tag = ("primal_gram", obj_cpu) if is_gram else ("dual_factor", obj_cpu)
-        p_cate_t, kc_cate = schur_cate_partial_from_rep(rep_tag, act_all, tf_t, n_obs, device, included_np=included_np, protect_local_modules=True, e_tf_bar=e_tf_bar, e_rel=e_rel)
+        p_cate_t, kc_cate = schur_cate_partial_from_rep(rep_tag, act_all, tf_t, n_obs, device, included_np=included_np, protect_local_modules=True, e_tf_bar=e_tf_bar, e_rel=e_rel,
+                                                      measured=(g_tt, c_tg, raw_diag, eig_tt) if is_native(device) else None)
         if kc_cate > 0:
-            pc_np = np.where(included_np, np.clip(p_cate_t.cpu().numpy(), -0.999999, 0.999999), 0.0)
-            np.minimum(p_unm, np.abs(pc_np).astype(dt_unm, copy=False), out=p_unm)
-            same_c = (p_dec * pc_np) > 0.0
-            p_dec = np.where(same_c, np.sign(p_dec) * np.minimum(np.abs(p_dec), np.abs(pc_np)), 0.0)
+            pc_np = _bounded_partial(p_cate_t, included_np)
+            p_dec, p_unm = _agree(p_dec, p_unm, pc_np)
             df_conf = max(df_conf, float(kc_cate))
         del p_cate_t
         if device.type == "cuda" and gn > 2000:
@@ -342,6 +380,105 @@ def _unified_whitened_pearl_channel(
         del z_dev
 
     return p_dec, p_unm, df_tf, df_conf
+
+
+def _empirical_scales(z, included, q_row, q_col, device):
+    """Exact linear quantiles of all included scores, globally and by axis."""
+    xp = ops_for(device)
+    if getattr(device, 'native', False):
+        z.masked_fill_(~xp.as_tensor(included, device=device), np.nan)
+        def pair(upper, dim):
+            levels = xp.as_tensor([0.5, upper], device=device, dtype=xp.float64)
+            return xp.nanquantile(z, levels, dim=dim).cpu().numpy()
+        return pair(0.75, None), pair(q_row, 1), pair(q_col, 0)
+
+    global_pair = np.quantile(z[included], [0.50, 0.75])
+    z[~included] = np.nan
+    def pair(a, selected, upper):
+        values = np.full((2, len(a)), np.nan, dtype=np.float64)
+        if np.any(selected):
+            levels = [0.5, upper]
+            if device is CPU:
+                values[:, selected] = xp.masked_quantiles(a, selected, levels)
+            else:
+                values[:, selected] = np.nanquantile(a[selected], levels, axis=1)
+        return values
+    return (global_pair, pair(z, included.any(axis=1), q_row),
+            pair(z.T, included.any(axis=0), q_col))
+
+
+def _axis_scale(q, upper, counts, global_scale, axis_size):
+    q50_hn = float(ndtri(0.75))
+    f_q50 = math.sqrt(2.0 / math.pi) * math.exp(-0.5 * q50_hn * q50_hn)
+    v0_q50 = 0.25 / (q50_hn * q50_hn * f_q50 * f_q50)
+    k0 = 2.0 * v0_q50 * math.log(float(max(axis_size, 2)))
+    df = np.maximum(counts.astype(np.float64) - 1.0, 0.0)
+    med = np.maximum(q[0] / q50_hn, q[1] / ndtri(0.5 + 0.5 * upper))
+    med = np.where(np.isfinite(med), np.maximum(med, global_scale), global_scale)
+    weight = df / np.maximum(df + k0, 1e-12)
+    return (1.0 - weight) * global_scale + weight * med
+
+
+def _log_integral(z, r, xp):
+    """Integrated one-sided evidence over a uniform interval of length r."""
+    cdf = log_ndtr if xp is np else xp.special.log_ndtr
+    la, lb = cdf(r - z), cdf(-z)
+    log_tail = la + xp.log1p(-xp.exp(xp.minimum(lb - la, -1e-15)))
+    log_e = 0.5 * (z * z) + log_tail + 0.5 * math.log(2.0 * math.pi) - xp.log(r) - math.log(2.0)
+    return xp.exp(xp.minimum(log_e, 600.0))
+
+
+def _calibrate(z_full, z_unm, sqrt_nu, included, weights_ref, e_tf_bar, device):
+    """Calibrate channel agreement against the *unmasked* score distribution."""
+    t_len, g = included.shape
+    q_row = max(0.75, 1.0 - 5.0 / max(math.sqrt(float(g)), 10.0))
+    q_col = max(0.50, 1.0 - 2.5 / max(float(t_len), 4.0))
+    pool, row, col = _empirical_scales(z_unm, included, q_row, q_col, device)
+    sig0 = max(1.0, float(pool[0]) / ndtri(0.75), float(pool[1]) / ndtri(0.875))
+    sr = _axis_scale(row, q_row, included.sum(axis=1), sig0, t_len)[:, None]
+    sc = _axis_scale(col, q_col, included.sum(axis=0), sig0, g)[None, :]
+    native = getattr(device, 'native', False)
+    xp = ops_for(device) if native else np
+    if native:
+        mask = xp.as_tensor(included, device=device)
+        sr, sc = xp.as_tensor(sr, device=device), xp.as_tensor(sc, device=device)
+    else:
+        mask = included
+        sr, sc = sr.astype(z_full.dtype), sc.astype(z_full.dtype)
+    sig = xp.maximum(xp.maximum(sr, sc), (sr * sc) / float(sig0))
+    if native:
+        z_full.div_(sig)
+    else:
+        z_full /= sig
+    del sig
+    discount = max(0.0, min(1.0, 1.0 - float(e_tf_bar) * float(e_tf_bar)))
+    if weights_ref is not None and discount > 1e-3:
+        magnitude = xp.where(mask, abs(weights_ref), 0.0)
+        if native:
+            scale = magnitude.amax(dim=0, keepdim=True).clamp_min(1e-12)
+            magnitude.mul_(2.5).div_(scale).clamp_(0.0, 1.0)
+            z_full.mul_(magnitude.mul_(discount).add_(1.0 - discount))
+        else:
+            magnitude = magnitude.astype(z_full.dtype, copy=False)
+            scale = np.maximum(magnitude.max(axis=0, keepdims=True), 1e-12)
+            magnitude *= 2.5
+            magnitude /= scale
+            np.clip(magnitude, 0.0, 1.0, out=magnitude)
+            magnitude *= discount
+            magnitude += 1.0 - discount
+            z_full *= magnitude
+        del magnitude
+    valid = mask & (sqrt_nu > 1e-8)
+    if native:
+        unit = xp.where(valid, sqrt_nu, 1.0)
+        e = _log_integral(z_full, unit, xp)
+        return e.masked_fill_(~valid, 0.0).cpu().numpy()
+    out = np.zeros(included.shape, dtype=np.float64)
+    if np.any(valid):
+        z = z_full[valid].astype(np.float64, copy=False)
+        r = sqrt_nu[valid].astype(np.float64, copy=False)
+        out[valid] = _log_integral(z, r, xp)
+    return out
 
 
 def conditional_ranks(
@@ -355,231 +492,89 @@ def conditional_ranks(
     e_rel: Optional[torch.Tensor] = None,
 ) -> np.ndarray:
     """Deterministic multi-parent IRLS-declosed, Schur-CATE-deconfounded, Huber-White calibrated e-values."""
+    torch = ops_for(device)
     t_len, g = included.shape
     if not included.size or not np.any(included) or n_obs < 12 or t_len == 0 or fdr_bundle is None:
         return np.zeros_like(included, dtype=np.float64)
 
+    if callable(fdr_bundle):
+        fdr_bundle = fdr_bundle()
     is_list_fb = isinstance(fdr_bundle, list)
-    _, obj_sq_cpu, obj_ln_cpu, obj_lg_cpu, v_white_sq, v_white_rt, proj_rank, is_gram = fdr_bundle
+    native = getattr(device, 'native', False)
+    xp = torch if native else np
     tf_t = torch.as_tensor(tf, dtype=torch.long, device=device)
-    big_fdr = (t_len * g) > 8_000_000
-    dt_np = np.float32 if big_fdr else np.float64
-
-    if callable(obj_sq_cpu):
-        obj_sq_cpu = obj_sq_cpu()
-    p_sq, punm_sq, df_tf1, df_c1 = _unified_whitened_pearl_channel(obj_sq_cpu, is_gram, n_obs, tf_t, included, device, e_tf_bar=e_tf_bar, e_rel=e_rel)
-    if is_list_fb:
-        fdr_bundle[1] = None
-    del obj_sq_cpu
-    if big_fdr:
-        p_sq = p_sq.astype(np.float32, copy=False)
-
-    sgn_ref = np.sign(p_sq)
-    if weights_ref is not None:
-        sgn_ref = np.where((p_sq * weights_ref) > 0.0, sgn_ref, 0)
-    np.abs(p_sq, out=p_sq)
-    p_min = p_sq
-    del p_sq
-
-    if callable(obj_ln_cpu):
-        obj_ln_cpu = obj_ln_cpu()
-    p_ln, punm_ln, df_tf2, df_c2 = _unified_whitened_pearl_channel(obj_ln_cpu, is_gram, n_obs, tf_t, included, device, e_tf_bar=e_tf_bar, e_rel=e_rel)
-    if is_list_fb:
-        fdr_bundle[2] = None
-    del obj_ln_cpu
-    if big_fdr:
-        p_ln = p_ln.astype(np.float32, copy=False)
-    punm_sq += punm_ln
-    del punm_ln
-    sgn_ref = np.where((sgn_ref * p_ln) > 0.0, sgn_ref, 0)
-    np.abs(p_ln, out=p_ln)
-    np.minimum(p_min, p_ln, out=p_min)
-    del p_ln
-
-    if callable(obj_lg_cpu):
-        obj_lg_cpu = obj_lg_cpu()
-    p_lg, punm_lg, df_tf3, df_c3 = _unified_whitened_pearl_channel(obj_lg_cpu, is_gram, n_obs, tf_t, included, device, e_tf_bar=e_tf_bar, e_rel=e_rel)
-    if is_list_fb:
-        fdr_bundle[3] = None
-    del obj_lg_cpu
-    if big_fdr:
-        p_lg = p_lg.astype(np.float32, copy=False)
-    punm_sq += punm_lg
-    del punm_lg
-    sgn_ref = np.where((sgn_ref * p_lg) > 0.0, sgn_ref, 0)
-    np.abs(p_lg, out=p_lg)
-    np.minimum(p_min, p_lg, out=p_min)
-    del p_lg
-    p_min[sgn_ref == 0] = dt_np(0.0)
-    del sgn_ref
-    punm_sq *= dt_np(1.0 / 3.0)
-    np.clip(punm_sq, dt_np(0.0), dt_np(0.999999), out=punm_sq)
-    p_unmasked = punm_sq
-    df_tf = max(df_tf1, df_tf2, df_tf3)
-    df_conf = max(df_c1, df_c2, df_c3)
+    big_fdr = work_dtype(torch)==torch.float32 and device is not CPU and (t_len * g) > 8_000_000
+    dt = np.float32 if big_fdr else np.float64
+    if weights_ref is not None and native:
+        weights_ref = torch.as_tensor(weights_ref, dtype=torch.float64, device=device)
+    # Each channel contributes one correlated estimate, its sign vote, and
+    # one magnitude *before* testing sign agreement. Consume it immediately.
+    proj_rank, is_gram = fdr_bundle[6:]
+    df_tf = df_conf = 0.0
+    for slot in (1, 2, 3):
+        obj = fdr_bundle[slot]
+        if callable(obj):
+            obj = obj()
+        p, bare, degree, latent = _unified_whitened_pearl_channel(
+            obj, is_gram, n_obs, tf_t, included, device, e_tf_bar=e_tf_bar, e_rel=e_rel)
+        if is_list_fb:
+            fdr_bundle[slot] = None
+        del obj
+        df_tf, df_conf = max(df_tf, degree), max(df_conf, latent)
+        if not native:
+            p = p.astype(dt, copy=False)
+        if slot == 1:
+            sign = xp.sign(p)
+            if weights_ref is not None:
+                sign = xp.where((p * weights_ref) > 0., sign, 0.)
+            min_corr, unmasked = abs(p), bare
+        else:
+            sign = xp.where((sign * p) > 0., sign, 0.)
+            min_corr = xp.minimum(min_corr, abs(p))
+            if native:
+                unmasked.add_(bare)
+            else:
+                unmasked += bare
+        del p, bare
 
     nu_hom = max(float(n_obs) - float(proj_rank) - df_tf - df_conf - 3.0, 4.0)
-    vw_max = np.maximum(v_white_sq.astype(dt_np, copy=False), v_white_rt.astype(dt_np, copy=False))
+    if native:
+        white = xp.maximum(fdr_bundle[4], fdr_bundle[5])
+        min_corr.masked_fill_(sign == 0, 0.)
+        unmasked.mul_(1.0 / 3.0).clamp_(0.0, 0.999999)
+    else:
+        white = xp.maximum(fdr_bundle[4].astype(dt, copy=False), fdr_bundle[5].astype(dt, copy=False))
+        min_corr[sign == 0] = dt(0.0)
+        unmasked *= dt(1.0 / 3.0)
+        np.clip(unmasked, dt(0.0), dt(0.999999), out=unmasked)
+    del sign
     if is_list_fb:
-        fdr_bundle[4] = None
-        fdr_bundle[5] = None
-    del v_white_sq, v_white_rt
-    np.maximum(vw_max, dt_np(1.0 / nu_hom), out=vw_max)
-    nu_pair = np.clip(dt_np(1.0) / vw_max - dt_np(3.0), dt_np(0.0), dt_np(nu_hom))
-    del vw_max
-
-    use_gpu_q = (device.type == "cuda") and ((t_len * g) > 250_000)
-    if use_gpu_q:
-        sn_g = torch.as_tensor(nu_pair, dtype=torch.float32, device=device).sqrt_()
-        sqrt_nu = sn_g.cpu().numpy().astype(dt_np, copy=False)
-        del nu_pair
-        pm_g = torch.as_tensor(p_min, dtype=torch.float32, device=device).clamp_(0.0, 0.999999)
-        pm_g.atanh_().mul_(sn_g)
-        z_full = pm_g.cpu().numpy().astype(dt_np, copy=False)
-        del pm_g
-        pu_g = torch.as_tensor(p_unmasked, dtype=torch.float32, device=device).clamp_(0.0, 0.999999)
-        pu_g.atanh_().mul_(sn_g)
-        z_unm = pu_g.cpu().numpy().astype(dt_np, copy=False)
-        del pu_g, sn_g
-        torch.cuda.empty_cache()
+        fdr_bundle[4] = fdr_bundle[5] = None
+    nu_pair = (dt(1.0) / xp.maximum(white, dt(1.0 / nu_hom))) - dt(3.0)
+    del white
+    if native:
+        root = nu_pair.clamp_(0., nu_hom).sqrt_()
+        z = min_corr.clamp_(0., 0.999999).atanh_().mul_(root)
+        z_unm = unmasked.atanh_().mul_(root)
     else:
-        sqrt_nu = np.sqrt(nu_pair)
-        del nu_pair
-        np.clip(p_min, dt_np(0.0), dt_np(0.999999), out=p_min)
-        np.arctanh(p_min, out=p_min)
-        p_min *= sqrt_nu
-        z_full = p_min
-
-        np.arctanh(p_unmasked, out=p_unmasked)
-        p_unmasked *= sqrt_nu
-        z_unm = p_unmasked
-
-    z_unm_inc = z_unm[included]
-    if z_unm_inc.size == 0:
-        return np.zeros((t_len, g), dtype=np.float64)
-
-    q50_hn = float(ndtri(0.75))
-    q75_hn = float(ndtri(0.875))
-    if use_gpu_q:
-        zu_g = torch.as_tensor(z_unm_inc, dtype=torch.float32, device=device)
-        qs_g = torch.quantile(zu_g, torch.tensor([0.50, 0.75], dtype=torch.float32, device=device))
-        sig0 = max(1.0, float(qs_g[0].item()) / q50_hn, float(qs_g[1].item()) / q75_hn)
-        del zu_g, qs_g
-    else:
-        sig0 = max(
-            1.0,
-            float(np.quantile(z_unm_inc, 0.50)) / q50_hn,
-            float(np.quantile(z_unm_inc, 0.75)) / q75_hn,
-        )
-    del z_unm_inc
-    z_sc = z_unm
-    z_sc[~included] = dt_np(np.nan)
-    n_row_valid = included.sum(axis=1, keepdims=True).astype(np.float64)
-    n_col_valid = included.sum(axis=0, keepdims=True).astype(np.float64)
-    w_row = n_row_valid / (n_row_valid + 16.0)
-    w_col = n_col_valid / (n_col_valid + 16.0)
-
-    med_r = np.full((t_len, 1), sig0, dtype=np.float64)
-    has_r = n_row_valid[:, 0] > 0
-    med_c = np.full((1, g), sig0, dtype=np.float64)
-    has_c = n_col_valid[0, :] > 0
-    q_row = max(0.75, 1.0 - 5.0 / max(math.sqrt(float(g)), 10.0))
-    dn_qrow = float(ndtri(0.5 + 0.5 * q_row))
-    q_col = max(0.50, 1.0 - 2.5 / max(float(t_len), 4.0))
-    dn_qcol = float(ndtri(0.5 + 0.5 * q_col))
-    if use_gpu_q:
-        z_g = torch.as_tensor(z_sc, dtype=torch.float32, device=device)
-        if np.any(has_r):
-            zr_g = z_g[torch.as_tensor(has_r, device=device)]
-            rq_g = torch.nanquantile(zr_g, torch.tensor([0.50, q_row], dtype=torch.float32, device=device), dim=1)
-            med_r[has_r, 0] = np.maximum(
-                rq_g[0].double().cpu().numpy() / q50_hn,
-                rq_g[1].double().cpu().numpy() / dn_qrow,
-            )
-            del zr_g, rq_g
-        if np.any(has_c):
-            hc_idx = np.where(has_c)[0]
-            qt_c = torch.tensor([0.50, q_col], dtype=torch.float32, device=device)
-            c_out = np.empty(hc_idx.size, dtype=np.float64)
-            for c0 in range(0, hc_idx.size, 8192):
-                c1 = min(hc_idx.size, c0 + 8192)
-                zc_g = z_g[:, torch.as_tensor(hc_idx[c0:c1], dtype=torch.long, device=device)]
-                cq_g = torch.nanquantile(zc_g, qt_c, dim=0)
-                c_out[c0:c1] = np.maximum(
-                    cq_g[0].double().cpu().numpy() / q50_hn,
-                    cq_g[1].double().cpu().numpy() / dn_qcol,
-                )
-                del zc_g, cq_g
-            med_c[0, has_c] = c_out
-        del z_g, z_sc
-        torch.cuda.empty_cache()
-    else:
-        if np.any(has_r):
-            r_q50 = np.nanquantile(z_sc[has_r], 0.50, axis=1) / q50_hn
-            r_qhi = np.nanquantile(z_sc[has_r], q_row, axis=1) / dn_qrow
-            med_r[has_r, 0] = np.maximum(r_q50, r_qhi)
-        if np.any(has_c):
-            c_q50 = np.nanquantile(z_sc[:, has_c], 0.50, axis=0) / q50_hn
-            c_qhi = np.nanquantile(z_sc[:, has_c], q_col, axis=0) / dn_qcol
-            med_c[0, has_c] = np.maximum(c_q50, c_qhi)
-        del z_sc
-    med_r = np.where(np.isfinite(med_r), np.maximum(med_r, sig0), sig0)
-    med_c = np.where(np.isfinite(med_c), np.maximum(med_c, sig0), sig0)
-    sr = ((1.0 - w_row) * sig0 + w_row * med_r).astype(dt_np)
-    sc_col = ((1.0 - w_col) * sig0 + w_col * med_c).astype(dt_np)
-    sig_mat = np.maximum(np.maximum(sr, sc_col), (sr * sc_col) / dt_np(max(sig0, 1.0)))
-
-    z_full /= sig_mat
-    del sig_mat
-
-    w_disc = max(0.0, min(1.0, 1.0 - float(e_tf_bar) * float(e_tf_bar)))
-    if weights_ref is not None and w_disc > 1e-3:
-        w_abs = np.where(included, np.abs(weights_ref).astype(dt_np, copy=False), dt_np(0.0))
-        col_max = np.maximum(w_abs.max(axis=0, keepdims=True), dt_np(1e-12))
-        w_abs *= dt_np(2.5)
-        w_abs /= col_max
-        np.clip(w_abs, dt_np(0.0), dt_np(1.0), out=w_abs)
-        w_abs *= dt_np(w_disc)
-        w_abs += dt_np(1.0 - w_disc)
-        z_full *= w_abs
-        del w_abs
-
-    z_cal = z_full[included].astype(np.float64, copy=False)
-    del z_full
-    r_scale = sqrt_nu[included].astype(np.float64, copy=False)
-    del sqrt_nu
-    e_inc = np.zeros(z_cal.shape, dtype=np.float64)
-    pos_nu = r_scale > 1e-8
-    if np.any(pos_nu):
-        z_p = z_cal[pos_nu]
-        r_p = r_scale[pos_nu]
-        if device.type == "cuda" and int(z_p.size) > 250_000:
-            zp_t = torch.as_tensor(z_p, dtype=torch.float64, device=device)
-            rp_t = torch.as_tensor(r_p, dtype=torch.float64, device=device)
-            la_t = torch.special.log_ndtr(rp_t - zp_t)
-            lb_t = torch.special.log_ndtr(-zp_t)
-            lt_t = la_t + torch.log1p(-torch.exp((lb_t - la_t).clamp_max(-1e-15)))
-            le_t = 0.5 * zp_t.square() + lt_t + 0.5 * math.log(2.0 * math.pi) - rp_t.log() - math.log(2.0)
-            e_inc[pos_nu] = torch.exp(le_t.clamp_max(600.0)).cpu().numpy()
-            del zp_t, rp_t, la_t, lb_t, lt_t, le_t
-        else:
-            la = log_ndtr(r_p - z_p)
-            lb = log_ndtr(-z_p)
-            log_tail = la + np.log1p(-np.exp(np.minimum(lb - la, -1e-15)))
-            log_e_p = 0.5 * (z_p * z_p) + log_tail + 0.5 * math.log(2.0 * math.pi) - np.log(r_p) - math.log(2.0)
-            e_inc[pos_nu] = np.exp(np.minimum(log_e_p, 600.0))
-    e_out = np.zeros((t_len, g), dtype=np.float64)
-    e_out[included] = e_inc
-    return e_out
+        root = np.sqrt(np.clip(nu_pair, dt(0.0), dt(nu_hom)))
+        np.clip(min_corr, dt(0.0), dt(0.999999), out=min_corr)
+        z = np.arctanh(min_corr, out=min_corr)
+        z *= root
+        z_unm = np.arctanh(unmasked, out=unmasked)
+        z_unm *= root
+    del nu_pair, min_corr, unmasked
+    return _calibrate(z, z_unm, root, included, weights_ref, e_tf_bar, device)
 
 
-def _fast_col_median(arr: np.ndarray) -> np.ndarray:
+def _fast_col_median(arr: np.ndarray, device) -> np.ndarray:
     """Exact O(N) order-statistic column median (uses GPU kthvalue when available for large matrices)."""
     n, g = arr.shape
     if n <= 64 or g == 0:
         return np.median(arr, axis=0) if g > 0 else np.empty(0, dtype=np.float64)
-    if n * g >= 200_000 and torch.cuda.is_available():
-        t_g = torch.as_tensor(np.ascontiguousarray(arr.T), dtype=torch.float64, device="cuda")
+    if n * g >= 200_000 and device.type == "cuda":
+        torch = ops_for(device)
+        t_g = torch.as_tensor(np.ascontiguousarray(arr.T), dtype=torch.float64, device=device)
         u_s = torch.sort(t_g, dim=1).values
         hi = n // 2
         res_g = u_s[:, hi] if (n % 2 == 1) else (0.5 * (u_s[:, hi - 1] + u_s[:, hi]))
@@ -909,6 +904,7 @@ def _accumulate_depth_stratified_nonneg(
     has_inv: bool,
     pos_inc_a: np.ndarray,
     pos_inc_z: np.ndarray,
+    device,
 ) -> None:
     """Vectorized O(nnz) zero-median + selective positive-median stratified Hoeffding-MGF accumulation."""
     if n_bins == 0:
@@ -982,7 +978,7 @@ def _accumulate_depth_stratified_nonneg(
                 continue
             u_s = pa_s * ia[:, None]
             v_s = pz_s * iz[:, None]
-            c_s = _fast_col_median(np.concatenate((u_s, v_s), axis=0))
+            c_s = _fast_col_median(np.concatenate((u_s, v_s), axis=0), device)
             xg = (u_s > c_s).sum(axis=0)
             yg = (v_s > c_s).sum(axis=0)
             xl = (u_s < c_s).sum(axis=0)
@@ -1032,8 +1028,18 @@ def randomized_response(
     names: list[str],
     alpha: float,
     compute_fdr: bool = True,
+    device=None,
 ):
     """Depth- and batch-stratified exact Hoeffding-MGF randomization test for sparse and dense matrices."""
+    # This entry point is also called without Nomos.fit. Acquire and
+    # restore the requested device in either case, including on exceptions.
+    if device is None or isinstance(device, str):
+        device = resolve_device("auto" if device is None else device)
+    with session(device):
+        return _randomized_response(profile, strata, control, condition, tf, names, alpha, compute_fdr, device)
+
+
+def _randomized_response(profile, strata, control, condition, tf, names, alpha, compute_fdr, device):
     n_rows_all, g = int(profile.shape[0]), int(profile.shape[1])
     m = len(tf)
     e = np.zeros((m, g), dtype=np.float64)
@@ -1042,13 +1048,19 @@ def randomized_response(
     if m == 0 or g == 0 or n_rows_all == 0:
         return e, np.zeros(m, dtype=np.float64), e, available
     max_log = -math.log(np.finfo(float).tiny)
-    has_cuda = torch.cuda.is_available()
+    torch = ops_for(device)
+    has_cuda = device.type == "cuda"
 
     is_sp = sparse.issparse(profile)
     col_nonneg = np.ones(g, dtype=bool)
     if is_sp:
-        prof_csr = profile.tocsr() if not sparse.isspmatrix_csr(profile) else profile
-        prof_csr.eliminate_zeros()
+        prof_csr = profile.tocsr()
+        if not prof_csr.has_canonical_format or np.count_nonzero(prof_csr.data) != prof_csr.nnz:
+            # Counts and detection both refer to the summed coordinates.
+            # Canonicalize a private buffer, never the caller's storage.
+            prof_csr = prof_csr.copy()
+            prof_csr.sum_duplicates()
+            prof_csr.eliminate_zeros()
         is_nonneg = bool(prof_csr.nnz == 0 or float(prof_csr.data.min()) >= 0.0)
         if is_nonneg:
             tot_inc = np.asarray(np.abs(prof_csr).sum(axis=1), dtype=np.float64).ravel()
@@ -1087,7 +1099,7 @@ def randomized_response(
         prof_csr = None
 
     prof_all_gpu = (
-        torch.as_tensor(np.ascontiguousarray(prof_np), dtype=(torch.float32 if (n_rows_all * g) > 40_000_000 else torch.float64), device="cuda")
+        torch.as_tensor(np.ascontiguousarray(prof_np), dtype=(work_dtype(torch) if (n_rows_all * g) > 40_000_000 else torch.float64), device=device)
         if (has_cuda and (not is_sp) and (n_rows_all * g) <= 25_000_000 and is_nonneg)
         else None
     )
@@ -1150,12 +1162,12 @@ def randomized_response(
                 if has_cuda and pa_csr.nnz <= 80_000_000:
                     import warnings as _w_sp
                     _w_sp.filterwarnings("ignore", category=UserWarning, message=".*Sparse.*")
-                    pa_g_csr = torch.sparse_csr_tensor(torch.as_tensor(pa_csr.indptr, dtype=torch.int32, device="cuda"), torch.as_tensor(pa_csr.indices, dtype=torch.int32, device="cuda"), torch.as_tensor(pa_csr.data, dtype=torch.float64, device="cuda"), size=(na, g), device="cuda")
-                    ip_t = torch.as_tensor(pa_csc.indptr, dtype=torch.int32, device="cuda")
-                    ic_t = torch.as_tensor(pa_csc.indices, dtype=torch.int32, device="cuda")
-                    dt_t = torch.as_tensor(pa_csc.data, dtype=torch.float64, device="cuda")
-                    pa_T_g = torch.sparse_csr_tensor(ip_t, ic_t, dt_t, size=(g, na), device="cuda")
-                    pa_sq_T_g = torch.sparse_csr_tensor(ip_t, ic_t, dt_t * dt_t, size=(g, na), device="cuda")
+                    pa_g_csr = torch.sparse_csr_tensor(torch.as_tensor(pa_csr.indptr, dtype=torch.int32, device=device), torch.as_tensor(pa_csr.indices, dtype=torch.int32, device=device), torch.as_tensor(pa_csr.data, dtype=torch.float64, device=device), size=(na, g), device=device)
+                    ip_t = torch.as_tensor(pa_csc.indptr, dtype=torch.int32, device=device)
+                    ic_t = torch.as_tensor(pa_csc.indices, dtype=torch.int32, device=device)
+                    dt_t = torch.as_tensor(pa_csc.data, dtype=torch.float64, device=device)
+                    pa_T_g = torch.sparse_csr_tensor(ip_t, ic_t, dt_t, size=(g, na), device=device)
+                    pa_sq_T_g = torch.sparse_csr_tensor(ip_t, ic_t, dt_t * dt_t, size=(g, na), device=device)
                     pa_sq_csr = (pa_T_csr, pa_sq_T_csr, pa_g_csr, pa_T_g, pa_sq_T_g)
                 else:
                     pa_sq_csr = (pa_T_csr, pa_sq_T_csr, None, None, None)
@@ -1167,8 +1179,8 @@ def randomized_response(
                 pa_dense = np.asarray(pa_sub, dtype=np.float64)
                 pa_pos_bin = (pa_dense > 0.0).astype(np.float64) if compute_fdr else None
                 if has_cuda:
-                    gpu_dt = torch.float32 if (na * g) > 40_000_000 else torch.float64
-                    pa_gpu = prof_all_gpu[torch.as_tensor(a_rows, dtype=torch.long, device="cuda")] if prof_all_gpu is not None else torch.as_tensor(np.ascontiguousarray(pa_sub), dtype=gpu_dt, device="cuda")
+                    gpu_dt = work_dtype(torch) if (na * g) > 40_000_000 else torch.float64
+                    pa_gpu = prof_all_gpu[torch.as_tensor(a_rows, dtype=torch.long, device=device)] if prof_all_gpu is not None else torch.as_tensor(np.ascontiguousarray(pa_sub), dtype=gpu_dt, device=device)
                     pa_sq_csr = pa_gpu * pa_gpu
                 else:
                     pa_gpu = None
@@ -1214,13 +1226,13 @@ def randomized_response(
                 if is_sp:
                     pa_T_csr, pa_sq_T_csr, pa_g_csr, pa_T_g, pa_sq_T_g = pa_sq_csr
                     pz_csr = prof_nc_sorted[nc_s0:nc_s1]
-                    m_a = ((pa_T_g @ torch.as_tensor(inv_la, dtype=torch.float64, device="cuda")).cpu().numpy() if pa_T_g is not None else np.asarray(pa_T_csr @ inv_la, dtype=np.float64).ravel()) / float(na)
+                    m_a = ((pa_T_g @ torch.as_tensor(inv_la, dtype=torch.float64, device=device)).cpu().numpy() if pa_T_g is not None else np.asarray(pa_T_csr @ inv_la, dtype=np.float64).ravel()) / float(na)
                     m_z = _csr_left_vec(inv_lz, pz_csr, g, sq_data=False) / float(nz)
                 elif pa_gpu is not None:
                     g_dt = pa_gpu.dtype
-                    pz_gpu = prof_all_gpu[torch.as_tensor(z_rows, dtype=torch.long, device="cuda")] if prof_all_gpu is not None else torch.as_tensor(np.ascontiguousarray(prof_np[z_rows]), dtype=g_dt, device="cuda")
-                    inv_la_g = torch.as_tensor(inv_la, dtype=g_dt, device="cuda")
-                    inv_lz_g = torch.as_tensor(inv_lz, dtype=g_dt, device="cuda")
+                    pz_gpu = prof_all_gpu[torch.as_tensor(z_rows, dtype=torch.long, device=device)] if prof_all_gpu is not None else torch.as_tensor(np.ascontiguousarray(prof_np[z_rows]), dtype=g_dt, device=device)
+                    inv_la_g = torch.as_tensor(inv_la, dtype=g_dt, device=device)
+                    inv_lz_g = torch.as_tensor(inv_lz, dtype=g_dt, device=device)
                     m_a = (inv_la_g @ pa_gpu).double().cpu().numpy() / float(na)
                     m_z = (inv_lz_g @ pz_gpu).double().cpu().numpy() / float(nz)
                 else:
@@ -1240,10 +1252,10 @@ def randomized_response(
                     u_lfc = (lfc - med_lfc) / scale_lfc
                     w_inv[both_pos] = 1.0 / (1.0 + (u_lfc * u_lfc) ** 2)
                     if is_sp:
-                        den_a = (pa_g_csr @ torch.as_tensor(w_inv, dtype=torch.float64, device="cuda")).cpu().numpy() if pa_g_csr is not None else np.asarray(pa_csr @ w_inv, dtype=np.float64).ravel()
+                        den_a = (pa_g_csr @ torch.as_tensor(w_inv, dtype=torch.float64, device=device)).cpu().numpy() if pa_g_csr is not None else np.asarray(pa_csr @ w_inv, dtype=np.float64).ravel()
                         den_z = np.asarray(pz_csr @ w_inv, dtype=np.float64).ravel()
                     elif pa_gpu is not None:
-                        w_inv_g = torch.as_tensor(w_inv, dtype=pa_gpu.dtype, device="cuda")
+                        w_inv_g = torch.as_tensor(w_inv, dtype=pa_gpu.dtype, device=device)
                         den_a = (pa_gpu @ w_inv_g).double().cpu().numpy()
                         den_z = (pz_gpu @ w_inv_g).double().cpu().numpy()
                     else:
@@ -1269,7 +1281,7 @@ def randomized_response(
                             acc_inc, acc_loo, acc_inv, pa_csr, pz_csr, True, pa_pos_bin, pz_pos_bin,
                             bin_a, bin_z, n_bins, na_s, nz_s,
                             inv_inc_a, inv_inc_z, inv_la, inv_lz, inv_da, inv_dz, has_inv,
-                            pos_inc_a_all, pos_inc_z_all,
+                            pos_inc_a_all, pos_inc_z_all, device,
                         )
                     else:
                         pz_d = np.asarray(prof_np[z_rows], dtype=np.float64)
@@ -1277,7 +1289,7 @@ def randomized_response(
                             acc_inc, acc_loo, acc_inv, pa_dense, pz_d, False, pa_pos_bin, (pz_d > 0.0).astype(np.float64),
                             bin_a, bin_z, n_bins, na_s, nz_s,
                             inv_inc_a, inv_inc_z, inv_la, inv_lz, inv_da, inv_dz, has_inv,
-                            pos_inc_a_all, pos_inc_z_all,
+                            pos_inc_a_all, pos_inc_z_all, device,
                         )
                 else:
                     pa_s1 = pa_src[:, None]
@@ -1286,18 +1298,18 @@ def randomized_response(
                         acc_inc, acc_loo, acc_inv, pa_s1, pz_s1, False, (pa_s1 > 0.0).astype(np.float64), (pz_s1 > 0.0).astype(np.float64),
                         bin_a, bin_z, n_bins, na_s, nz_s,
                         inv_inc_a, inv_inc_z, inv_la, inv_lz, inv_da, inv_dz, has_inv,
-                        pos_inc_a_all, pos_inc_z_all,
+                        pos_inc_a_all, pos_inc_z_all, device,
                     )
 
                 if is_sp:
-                    inv_da_t = torch.as_tensor(inv_da, dtype=torch.float64, device="cuda") if pa_T_g is not None else None
+                    inv_da_t = torch.as_tensor(inv_da, dtype=torch.float64, device=device) if pa_T_g is not None else None
                     mu_u = ((pa_T_g @ inv_da_t).cpu().numpy() if pa_T_g is not None else np.asarray(pa_T_csr @ inv_da, dtype=np.float64).ravel()) / float(na)
                     mu_v = _csr_left_vec(inv_dz, pz_csr, g, sq_data=False) / float(nz)
                     eu2 = ((pa_sq_T_g @ (inv_da_t * inv_da_t)).cpu().numpy() if pa_sq_T_g is not None else np.asarray(pa_sq_T_csr @ (inv_da * inv_da), dtype=np.float64).ravel()) / float(na)
                     ev2 = _csr_left_vec(inv_dz * inv_dz, pz_csr, g, sq_data=True) / float(nz)
                 elif pa_gpu is not None:
-                    inv_da_g = torch.as_tensor(inv_da, dtype=pa_gpu.dtype, device="cuda")
-                    inv_dz_g = torch.as_tensor(inv_dz, dtype=pa_gpu.dtype, device="cuda")
+                    inv_da_g = torch.as_tensor(inv_da, dtype=pa_gpu.dtype, device=device)
+                    inv_dz_g = torch.as_tensor(inv_dz, dtype=pa_gpu.dtype, device=device)
                     mu_u = (inv_da_g @ pa_gpu).double().cpu().numpy() / float(na)
                     mu_v = (inv_dz_g @ pz_gpu).double().cpu().numpy() / float(nz)
                     eu2 = ((inv_da_g * inv_da_g) @ pa_sq_csr).double().cpu().numpy() / float(na)
@@ -1365,7 +1377,7 @@ def randomized_response(
                         acc_inc, acc_loo, acc_inv, pa, pz, False, pa_pos_bin, (pz > 0.0).astype(np.float64),
                         bin_a, bin_z, n_bins, na_s, nz_s,
                         inv_inc_a, inv_inc_z, inv_la, inv_lz, inv_da, inv_dz, has_inv,
-                        pos_inc_a_all, pos_inc_z_all,
+                        pos_inc_a_all, pos_inc_z_all, device,
                     )
                 else:
                     pa_s1 = pa[:, src_i : src_i + 1]
@@ -1374,7 +1386,7 @@ def randomized_response(
                         acc_inc, acc_loo, acc_inv, pa_s1, pz_s1, False, (pa_s1 > 0.0).astype(np.float64), (pz_s1 > 0.0).astype(np.float64),
                         bin_a, bin_z, n_bins, na_s, nz_s,
                         inv_inc_a, inv_inc_z, inv_la, inv_lz, inv_da, inv_dz, has_inv,
-                        pos_inc_a_all, pos_inc_z_all,
+                        pos_inc_a_all, pos_inc_z_all, device,
                     )
                 u_inv = pa * inv_da[:, None]
                 v_inv = pz * inv_dz[:, None]
@@ -1440,7 +1452,7 @@ def randomized_response(
                         v_s = v_in[rz_s]
                         nt_s = int(u_s.shape[0]) + int(v_s.shape[0])
                         nz_cur = int(v_s.shape[0])
-                        c_s = _fast_col_median(np.concatenate((u_s, v_s), axis=0))
+                        c_s = _fast_col_median(np.concatenate((u_s, v_s), axis=0), device)
                         xg = (u_s > c_s).sum(axis=0)
                         yg = (v_s > c_s).sum(axis=0)
                         xl = (u_s < c_s).sum(axis=0)
@@ -1449,20 +1461,20 @@ def randomized_response(
                             # Non-negative columns use exact same compositional-closure normalized splits (zero cliff for 1 negative entry!)
                             u_i_s = np.where(nn_mask[None, :], u_s * inv_inc_a_nn[ra_s, None], u_s)
                             v_i_s = np.where(nn_mask[None, :], v_s * inv_inc_z_nn[rz_s, None], v_s)
-                            c_i = _fast_col_median(np.concatenate((u_i_s, v_i_s), axis=0))
+                            c_i = _fast_col_median(np.concatenate((u_i_s, v_i_s), axis=0), device)
                             xgi, ygi = (u_i_s > c_i).sum(axis=0), (v_i_s > c_i).sum(axis=0)
                             xli, yli = (u_i_s < c_i).sum(axis=0), (v_i_s < c_i).sum(axis=0)
                             acc_inc.add_counts(nt_s, nz_cur, xgi + ygi, ygi, xli + yli, yli)
                             u_l_s = np.where(nn_mask[None, :], u_s * inv_la_nn[ra_s, None], u_s)
                             v_l_s = np.where(nn_mask[None, :], v_s * inv_lz_nn[rz_s, None], v_s)
-                            c_l = _fast_col_median(np.concatenate((u_l_s, v_l_s), axis=0))
+                            c_l = _fast_col_median(np.concatenate((u_l_s, v_l_s), axis=0), device)
                             xgl, ygl = (u_l_s > c_l).sum(axis=0), (v_l_s > c_l).sum(axis=0)
                             xll, yll = (u_l_s < c_l).sum(axis=0), (v_l_s < c_l).sum(axis=0)
                             acc_loo.add_counts(nt_s, nz_cur, xgl + ygl, ygl, xll + yll, yll)
                             if has_inv_nn:
                                 u_d_s = np.where(nn_mask[None, :], u_s * inv_da_nn[ra_s, None], u_s)
                                 v_d_s = np.where(nn_mask[None, :], v_s * inv_dz_nn[rz_s, None], v_s)
-                                c_d = _fast_col_median(np.concatenate((u_d_s, v_d_s), axis=0))
+                                c_d = _fast_col_median(np.concatenate((u_d_s, v_d_s), axis=0), device)
                                 xgd, ygd = (u_d_s > c_d).sum(axis=0), (v_d_s > c_d).sum(axis=0)
                                 xld, yld = (u_d_s < c_d).sum(axis=0), (v_d_s < c_d).sum(axis=0)
                                 acc_inv.add_counts(nt_s, nz_cur, xgd + ygd, ygd, xld + yld, yld)

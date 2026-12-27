@@ -8,13 +8,25 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Union
 
 import numpy as np
-import pandas as pd
 from scipy import sparse
-import torch
+from typing import TYPE_CHECKING
+
+from ._backend import CPU, inference, is_torch_tensor, ops_for, resolve_device
+
+if TYPE_CHECKING:
+    import pandas as pd
+    import torch
 
 from ._evidence import conditional_ranks, qvalues, randomized_response
 from ._measurement import _ActiveColumnView, apply_exposure_link, measure_expression, scan_active_columns
 from ._response import infer_unified_grn
+
+
+def _is_frame(value):
+    if not hasattr(value, "columns"):
+        return False
+    import pandas as pd
+    return isinstance(value, pd.DataFrame)
 
 
 def _ensure_sliceable(X):
@@ -41,7 +53,7 @@ def _extract_matrix_and_names(
             X = data.X
         gnames = list(map(str, data.var_names)) if gene_names is None else list(map(str, gene_names))
         return _ensure_sliceable(X), gnames
-    if isinstance(data, pd.DataFrame):
+    if _is_frame(data):
         gnames = list(map(str, data.columns)) if gene_names is None else list(map(str, gene_names))
         return data.to_numpy(dtype=np.float64), gnames
     if layer is not None:
@@ -62,7 +74,7 @@ def _align_labeled_tf_gene_matrix(
     dtype,
 ) -> np.ndarray:
     """Align a DataFrame (or raw ndarray) of shape (n_tfs, n_genes) by TF row and gene column name."""
-    if isinstance(mat, pd.DataFrame) or (
+    if _is_frame(mat) or (
         hasattr(mat, "index") and hasattr(mat, "columns") and hasattr(mat, "iloc")
     ):
         row_labels = list(map(str, mat.index))
@@ -95,7 +107,7 @@ def _align_labeled_tf_gene_matrix(
         col_idx = [col_map[g] for g in gnames]
         arr = np.asarray(mat.iloc[row_idx, col_idx], dtype=dtype)
     else:
-        if isinstance(mat, torch.Tensor):
+        if is_torch_tensor(mat):
             mat = mat.detach().cpu().numpy()
         arr = np.asarray(mat, dtype=dtype)
         if arr.shape != (len(t_names), len(gnames)):
@@ -110,6 +122,7 @@ def _align_labeled_tf_gene_matrix(
 def _extract_obs_labels(data, key_or_arr, n_obs: int, arg_name: str) -> Optional[np.ndarray]:
     if key_or_arr is None:
         return None
+    import pandas as pd
     if isinstance(key_or_arr, str):
         if not hasattr(data, "obs") or key_or_arr not in data.obs:
             raise KeyError(f"{arg_name} column {key_or_arr!r} not found in adata.obs.")
@@ -169,6 +182,7 @@ def _stream_linked_rates(
     chunk_size: int = 8192,
 ):
     """Stream active-column expression matrix through fitted exposure link (preserving CSR sparsity when sparse)."""
+    torch = ops_for(device)
     n, g = x_view.shape
     if n == 0 or g == 0:
         return np.empty((n, g), dtype=np.float64)
@@ -236,6 +250,7 @@ class GRNResult:
 
     def regulons(self, fdr: Optional[float] = 0.05, top_k: Optional[int] = None) -> pd.DataFrame:
         """Return a tidy directed TF -> Target table sorted by absolute regulatory strength."""
+        import pandas as pd
         if fdr is not None and self.qvalues is None:
             raise ValueError(
                 "FDR filtering requested (fdr is not None), but this result was fit with compute_fdr=False. "
@@ -285,6 +300,7 @@ class GRNResult:
 
     def cell_state_regulons(self, state: Union[int, str] = 0) -> pd.DataFrame:
         """Return the cell-state-specific regulatory matrix for a state index or `groupby` label."""
+        import pandas as pd
         if not self.state_weights:
             raise ValueError("No cell-state regulatory matrices stored.")
         if isinstance(state, str):
@@ -339,11 +355,9 @@ class Nomos:
         self._A_tt_: Optional[np.ndarray] = None
 
     def _resolve_device(self) -> torch.device:
-        if self.device == "auto":
-            return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        return torch.device(self.device)
+        return resolve_device(self.device)
 
-    @torch.no_grad()
+    @inference
     def fit(
         self,
         data,
@@ -467,6 +481,7 @@ class Nomos:
         pert_arr = _extract_obs_labels(data, perturbation_key, N, "perturbation_key")
 
         dev = self._resolve_device()
+        torch = ops_for(dev)
 
         control = np.ones(N, dtype=bool)
         if pert_arr is not None:
@@ -508,7 +523,7 @@ class Nomos:
         c_link, max_val, dim = 0.0, 0.0, max(1, n_obs - 1)
         diag_resp = {"K_conf": 0, "f_mp": 1.0, "f_raw": 1.0, "f_bio": 1.0, "f_eff": 1.0, "nu_h": 2.0, "nu_mp": 2.0}
         e_vals: Optional[np.ndarray] = None
-        profile_sub_full = np.zeros((min(n_obs, 1), G), dtype=np.float64)
+        centroid = np.zeros(G, dtype=np.float64)
 
         if g_act >= 2 and len(tf_act_cols) >= 1:
             x_act_view = _ActiveColumnView(X_obs, active_idx)
@@ -542,8 +557,9 @@ class Nomos:
                 nnz_c = int(c_raw.size)
                 sd_s1_np = np.zeros(g_act, dtype=np.float64)
                 sd_s2_np = np.zeros(g_act, dtype=np.float64)
-                for p0 in range(0, nnz_c, 16_000_000):
-                    p1 = min(nnz_c, p0 + 16_000_000)
+                step = torch.tile_rows(1) if dev is CPU else dev.cache_bytes // np.dtype(float).itemsize if getattr(dev, "native", False) else 16_000_000
+                for p0 in range(0, nnz_c, step):
+                    p1 = min(nnz_c, p0 + step)
                     cd = np.asarray(c_raw[p0:p1], dtype=np.float64)
                     ci = c_idx[p0:p1]
                     sd_s1_np += np.bincount(ci, weights=cd, minlength=g_act)
@@ -554,6 +570,8 @@ class Nomos:
                 del sd_s1_np, sd_s2_np, sd_mu_np
             else:
                 rb_sd = max(256, min(int(self.chunk_size), max(512, (8 * 1024 * 1024) // max(g_act, 1))))
+                if dev is CPU:
+                    rb_sd = min(rb_sd, torch.tile_rows(g_act))
                 sd_s1 = torch.zeros(g_act, dtype=torch.float64, device=dev)
                 sd_s2 = torch.zeros(g_act, dtype=torch.float64, device=dev)
                 for s0 in range(0, n_obs, rb_sd):
@@ -566,9 +584,14 @@ class Nomos:
                 del sd_s1, sd_s2, sd_mu
             x_act_view.clear_gpu_cache()
 
-            ps_dt = np.float32 if (int(profile_sub_act.shape[0]) * G) > 20_000_000 else np.float64
-            profile_sub_full = np.zeros((profile_sub_act.shape[0], G), dtype=ps_dt)
-            profile_sub_full[:, active_idx] = profile_sub_act.cpu().numpy().astype(ps_dt, copy=False)
+            if group_arr is None:
+                # The global state stores only one centroid. Do not expand
+                # the profile to all genes or hold it through calibration.
+                ps_dt = np.float32 if (int(profile_sub_act.shape[0]) * G) > 20_000_000 else np.float64
+                centroid = np.zeros(G, dtype=ps_dt)
+                profile = profile_sub_act.cpu().numpy().astype(ps_dt, order="C", copy=False)
+                centroid[active_idx] = profile.mean(axis=0)
+                del profile
             del profile_sub_act
 
             e_tf_bar_val = float(e_rel[tf_act_t].mean().clamp(0.0, 1.0).item())
@@ -605,7 +628,7 @@ class Nomos:
                 if len(tf_c_all) > 0:
                     rate_all_act = _stream_linked_rates(view_all, c_link, max_val, dev, chunk_size=self.chunk_size)
                     obs_eff_act, rel_pert_act, e_pert_act, avail_act = randomized_response(
-                        rate_all_act, batch_arr, control, pert_arr, tf_c_all, [t_names[i] for i in tf_r_all], float(fdr_alpha), compute_fdr=compute_fdr
+                        rate_all_act, batch_arr, control, pert_arr, tf_c_all, [t_names[i] for i in tf_r_all], float(fdr_alpha), compute_fdr=compute_fdr, device=dev
                     )
                     del rate_all_act
 
@@ -748,7 +771,7 @@ class Nomos:
             q_vals = qvalues(e_vals, included)
             sel = q_vals <= float(fdr_alpha)
 
-        state_weights: List[np.ndarray] = [weights.astype(np.float32)]
+        state_weights: List[np.ndarray] = []
         state_names: List[str] = ["global"]
         centroids_list: List[np.ndarray] = []
         if group_arr is not None:
@@ -786,7 +809,8 @@ class Nomos:
                     centroids_list.append(cent_full)
                 state_names.append(str(gl))
         else:
-            centroids_list.append(profile_sub_full.mean(axis=0))
+            state_weights.append(weights.astype(np.float32))
+            centroids_list.append(centroid)
 
         res = GRNResult(
             weights=np.asarray(weights, dtype=np.float64),
@@ -859,6 +883,7 @@ class Nomos:
         state: Optional[Union[int, str]] = None,
     ) -> Union[pd.Series, np.ndarray]:
         """Predict steady-state transcriptional shift under single or combinatorial interventions."""
+        import pandas as pd
         if self.result_ is None:
             raise RuntimeError("Call fit() before simulate_perturbation().")
         W_override = self.result_.cell_state_regulons(state).to_numpy(dtype=np.float64) if state is not None else None
@@ -899,6 +924,7 @@ class Nomos:
         return shift.astype(np.float32)
 
     def _align_query_data(self, data, layer: Optional[str] = None):
+        import pandas as pd
         ref = list(self.result_.gene_names)
         if hasattr(data, "X") and hasattr(data, "var_names"):
             names = list(map(str, data.var_names))
@@ -916,7 +942,7 @@ class Nomos:
                 if missing:
                     raise KeyError(f"{len(missing)} fitted genes absent from data, e.g. {missing[:5]}")
                 data = data[:, [idx_map[g] for g in ref]]
-        elif isinstance(data, pd.DataFrame):
+        elif _is_frame(data):
             names = list(map(str, data.columns))
             if names != ref:
                 idx_map = {}
@@ -936,9 +962,10 @@ class Nomos:
         obs_names = list(data.obs_names) if hasattr(data, "obs_names") else (list(data.index) if isinstance(data.index if hasattr(data, "index") else None, pd.Index) else None)
         return X, obs_names
 
-    @torch.no_grad()
+    @inference
     def cell_activity(self, data, layer: Optional[str] = None, as_dataframe: bool = True) -> Union[pd.DataFrame, np.ndarray]:
         """Compute per-cell regulator activity scores strictly over fitted active columns."""
+        import pandas as pd
         if self.result_ is None:
             raise RuntimeError("Call fit() before cell_activity().")
         X, obs_names = self._align_query_data(data, layer=layer)
@@ -951,6 +978,7 @@ class Nomos:
             return pd.DataFrame(z0, index=obs_names, columns=self.result_.tf_names) if as_dataframe else z0
 
         dev = self._resolve_device()
+        torch = ops_for(dev)
         q_view = _ActiveColumnView(X, act_idx)
         W_act = self.result_.weights[:, act_idx].astype(np.float64)
         W_norm = W_act / np.maximum(np.linalg.norm(W_act, axis=1, keepdims=True), 1e-8)
@@ -969,9 +997,10 @@ class Nomos:
             del blk, prof, rates, z_q
         return pd.DataFrame(out, index=obs_names, columns=self.result_.tf_names) if as_dataframe else out
 
-    @torch.no_grad()
+    @inference
     def assign_states(self, data, layer: Optional[str] = None) -> pd.Series:
         """Assign query cells to the nearest fitted cell-state centroid."""
+        import pandas as pd
         if self.result_ is None:
             raise RuntimeError("Call fit() before assign_states().")
         X, obs_names = self._align_query_data(data, layer=layer)
@@ -980,6 +1009,7 @@ class Nomos:
         if len(names) <= 1 or self._state_centroids_ is None:
             return pd.Series([names[0]] * n_q, index=obs_names, name="nomos_state")
         dev = self._resolve_device()
+        torch = ops_for(dev)
         act_idx = getattr(self, "_active_idx_", np.arange(int(X.shape[1]), dtype=np.int64))
         cents = self._state_centroids_[:, act_idx]
         c_nrm = cents / np.maximum(np.linalg.norm(cents, axis=1, keepdims=True), 1e-12)

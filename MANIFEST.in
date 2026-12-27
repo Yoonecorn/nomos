@@ -1,1 +1,2 @@
 include benchmarks/benchmark_scaling.py
+include tools/build_cuda.py

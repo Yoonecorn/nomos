@@ -6,12 +6,18 @@ from typing import Optional, Tuple
 
 import numpy as np
 from scipy.special import ndtri
-import torch
+from typing import TYPE_CHECKING
+
+from ._backend import CPU, is_native, is_native_cuda, ops_for, work_dtype
+
+if TYPE_CHECKING:
+    import torch
 
 
 def _fast_eigh(m: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fast symmetric eigendecomposition (GPU FP32 above 512 on CUDA, CPU LAPACK 385..512 to avoid L4 1:64 FP64 stall)."""
-    if m.device.type == "cuda" and m.dtype == torch.float64:
+    torch = ops_for(m)
+    if m.device.type == "cuda" and m.dtype == torch.float64 and work_dtype(torch)==torch.float32:
         sz = int(m.shape[0])
         if sz > 512:
             mf = m.float()
@@ -24,8 +30,30 @@ def _fast_eigh(m: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return torch.linalg.eigh(m)
 
 
+def _leading_eigh(m, columns, extent):
+    """Spectrum statistics used by the exact spike threshold."""
+    if is_native(m.device):
+        return ops_for(m).spike_eigh(m, columns, extent)
+    ev, v = _fast_eigh(m)
+    return ev, v, _spectrum_center(ev, extent)
+
+
+def _spectrum_center(values, extent):
+    # Values are ascending. Negative roundoff and padded modes are zero.
+    n = len(values)
+    return .5 * sum(max(float(values[n-1-j].item()), 0.) if j < n else 0.
+                    for j in ((extent-1)//2, extent//2)) if extent else 0.
+
+
+def _symmetric(x):
+    """Symmetrize a matrix without evaluating its product twice."""
+    return 0.5 * (x + x.T)
+
+
 def _det_median(x: torch.Tensor, dim: int = -1, keepdim: bool = False) -> torch.Tensor:
     """Deterministic median across both CPU and CUDA backends."""
+    if x.device is CPU:
+        return ops_for(x).median(x, dim, keepdim)
     if x.ndim == 1 and dim in (-1, 0):
         xs = x.sort().values
         n = xs.numel()
@@ -42,16 +70,20 @@ def _det_median(x: torch.Tensor, dim: int = -1, keepdim: bool = False) -> torch.
 
 
 def _exprel(x: torch.Tensor) -> torch.Tensor:
-    return torch.where(x == 0, 1.0, torch.expm1(x) / x)
+    torch = ops_for(x)
+    nonzero = x != 0
+    return torch.where(nonzero, torch.expm1(x) / torch.where(nonzero, x, 1.0), 1.0)
 
 
 def _angular_bayes_factor(angle: torch.Tensor, nu: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Exact spherical Bayes factor logL and posterior signal energy under isotropic degrees of freedom nu."""
+    torch = ops_for(angle)
     p = nu / 2.0
     ell = nu / (1.0 + nu)
     z = ell * angle
     h = -torch.log1p(-z)
-    d = torch.where(z > 0, h / z, 1.0)
+    z_safe = torch.where(z > 0, z, 1.0)
+    d = torch.where(z > 0, h / z_safe, 1.0)
     a = d * _exprel((1.0 - p) * h)
     i_val = (1.0 - z) * a
     u_val = d * _exprel(-p * h)
@@ -62,28 +94,32 @@ def _angular_bayes_factor(angle: torch.Tensor, nu: torch.Tensor) -> Tuple[torch.
         - math.log(2.0)
     )
 
-    z_safe = torch.where(z > 0, z, 1.0)
     direct = (i_val - d * (1.0 - z).square() * _exprel((2.0 - p) * h)) / z_safe
     recurrence = (1.0 - z) * (1.0 - a) / (z_safe * torch.where(p == 2.0, 1.0, p - 2.0))
     j_val = torch.where(p >= 3.0, recurrence, direct)
 
     small = (p + 1.0) * z <= 1.0
-    if bool(small.any()):
+    if getattr(angle.device,"native",False):
+        torch.refine_integral(j_val,p,z,h)
+    elif bool(small.any()):
         pm = p.expand_as(z)[small]
         zm = z[small]
         sc = torch.exp(-pm * h[small])
-        power = torch.ones_like(pm)
-        result = power / 2.0
-        eps = torch.finfo(z.dtype).eps
-        k = 0
-        while k < 512:
-            k += 1
-            power = power * zm * ((pm + k - 1.0) / k)
-            term = power / (k + 2.0)
-            result = result + term
-            ratio = zm * ((pm + k) / (k + 1.0)).clamp_min(1.0)
-            if bool((term * ratio <= eps * (1.0 - ratio) * result).all()):
-                break
+        if angle.device is CPU:
+            result = torch.small_angle_integral(pm, zm)
+        else:
+            power = torch.ones_like(pm)
+            result = power / 2.0
+            eps = torch.finfo(z.dtype).eps
+            k = 0
+            while k < 512:
+                k += 1
+                power = power * zm * ((pm + k - 1.0) / k)
+                term = power / (k + 2.0)
+                result = result + term
+                ratio = zm * ((pm + k) / (k + 1.0)).clamp_min(1.0)
+                if bool((term * ratio <= eps * (1.0 - ratio) * result).all()):
+                    break
         j_val[small] = result * sc
 
     energy = ell * (2.0 - 3.0 * j_val) / (nu * u_val.clamp_min(torch.finfo(z.dtype).tiny))
@@ -92,6 +128,7 @@ def _angular_bayes_factor(angle: torch.Tensor, nu: torch.Tensor) -> Tuple[torch.
 
 def _incidence_jeffreys_mle(likelihood: torch.Tensor) -> torch.Tensor:
     """Strictly concave Jeffreys-simplex regulator prior maximum likelihood estimator."""
+    torch = ops_for(likelihood)
     t, g = likelihood.shape
     if t == 0 or g == 0:
         return likelihood.new_full((t,), 1.0 / max(t, 1))
@@ -150,6 +187,7 @@ def _predict_angular(
     e_tf_exp: float = 1.0,
 ) -> torch.Tensor:
     """Non-underflowing spherical angular Bayes-factor posterior with regulator-neutral O(1/dim) background."""
+    torch = ops_for(r)
     active = scale > 0
     t_len, g_len = r.shape
     dev = r.device
@@ -160,11 +198,11 @@ def _predict_angular(
         return torch.zeros_like(r)
 
     use_f32_store = (t_len * g_len) > 4_000_000
-    st_dt = torch.float32 if use_f32_store else torch.float64
+    st_dt = work_dtype(torch) if use_f32_store else torch.float64
     log_l_all = torch.zeros((t_len, g_len), dtype=st_dt, device=dev)
     energy_all = torch.zeros((t_len, g_len), dtype=st_dt, device=dev)
 
-    blk = 1024
+    blk = min(1024, torch.tile_rows(t_len)) if dev is CPU else 1024
     for j0 in range(0, g_len, blk):
         sl = slice(j0, min(j0 + blk, g_len))
         r_sl = r[:, sl].double()
@@ -182,31 +220,38 @@ def _predict_angular(
         p = torch.full((t_ext,), 1.0 / max(t_ext, 1), dtype=torch.float64, device=dev)
         tiny_j = torch.finfo(torch.float64).tiny
         denom_c = float(n_cv) + 0.5 * float(t_ext)
+        factors = torch.incidence_factors(log_l_all, valid, cv_idx) if is_native(dev) else None
         for _ in range(35):
             grad_em = torch.zeros(t_ext, dtype=torch.float64, device=dev)
             for c0 in range(0, n_cv, 2048):
                 cols = cv_idx[c0 : min(c0 + 2048, n_cv)]
-                ll_b = log_l_all[:, cols].double()
-                ll_e = torch.cat((ll_b, ll_b.new_zeros((1, ll_b.shape[1]))), dim=0)
-                f_blk = torch.exp(ll_e - ll_e.amax(dim=0, keepdim=True))
-                v_e = torch.cat((valid[:, cols], torch.ones((1, ll_b.shape[1]), dtype=torch.bool, device=dev)), dim=0)
-                f_blk.masked_fill_(~v_e, 0.0)
+                if factors is not None:
+                    f_blk = factors[:, c0:c0+2048]
+                else:
+                    ll_b = log_l_all[:, cols].double()
+                    ll_e = torch.cat((ll_b, ll_b.new_zeros((1, ll_b.shape[1]))), dim=0)
+                    f_blk = torch.exp(ll_e - ll_e.amax(dim=0, keepdim=True))
+                    v_e = torch.cat((valid[:, cols], torch.ones((1, ll_b.shape[1]), dtype=torch.bool, device=dev)), dim=0)
+                    f_blk.masked_fill_(~v_e, 0.0)
+                    del ll_b, ll_e, v_e
                 grad_em.add_(f_blk @ (1.0 / torch.clamp(p @ f_blk, min=tiny_j)))
-                del ll_b, ll_e, f_blk
+                del f_blk
             p_new = (p * grad_em + 0.5) / denom_c
             p_new = p_new / p_new.sum().clamp_min(tiny_j)
             if float((p_new - p).abs().max().item()) < 1e-9:
                 p = p_new
                 break
             p = p_new
+        del factors
     else:
         ll_cv = log_l_all[:, cv_idx].double()
         ll_ext = torch.cat((ll_cv, ll_cv.new_zeros((1, n_cv))), dim=0)
         fac_cv = torch.exp(ll_ext - ll_ext.amax(dim=0, keepdim=True))
         v_ext_cv = torch.cat((valid[:, cv_idx], torch.ones((1, n_cv), dtype=torch.bool, device=dev)), dim=0)
         fac_cv.masked_fill_(~v_ext_cv, 0.0)
+        del ll_cv, ll_ext, v_ext_cv
         p = _incidence_jeffreys_mle(fac_cv)
-        del ll_cv, ll_ext, fac_cv
+        del fac_cv
 
     log_p = p.clamp_min(1e-300).log()[:, None]
     out = torch.zeros((t_len, g_len), dtype=st_dt, device=dev)
@@ -270,8 +315,9 @@ def _unpack_rep(rep, device: torch.device) -> Tuple[bool, torch.Tensor]:
 
 def _det_orthonormal_cols(k_mat: torch.Tensor, max_cols: int) -> torch.Tensor:
     """Bit-deterministic column-space orthonormalization via CPU LAPACK/BLAS float64 (avoids CUDA gesvd nondeterminism & L4 1:64 FP64 stalls!)."""
+    torch = ops_for(k_mat)
     dev_out = k_mat.device
-    if (dev_out.type == "cuda") and (int(k_mat.numel()) >= 65_536):
+    if (dev_out.type == "cuda") and work_dtype(torch)==torch.float32 and (int(k_mat.numel()) >= 65_536):
         kf = k_mat.float()
         if int(kf.shape[1]) > 512:
             gk_f = kf.T @ kf
@@ -303,9 +349,13 @@ def _det_orthonormal_cols(k_mat: torch.Tensor, max_cols: int) -> torch.Tensor:
         inv_sqrt = ((vo[:, keep2] * eo[keep2].rsqrt()[None, :]) @ vo[:, keep2].T).float().to(dev_out)
         return (qf @ inv_sqrt).double()
     kd = k_mat.double()
-    gram_k = (kd.T @ kd).cpu()
-    gram_k = 0.5 * (gram_k + gram_k.T)
-    ev_k, v_k = torch.linalg.eigh(gram_k)
+    if getattr(dev_out, "native", False):
+        gram_k = _symmetric(kd.T @ kd)
+        ev_k, v_k, _ = torch.spike_eigh(gram_k, max_cols, 0)
+    else:
+        gram_k = (kd.T @ kd).cpu()
+        gram_k = 0.5 * (gram_k + gram_k.T)
+        ev_k, v_k = torch.linalg.eigh(gram_k)
     ev_k = ev_k.flip(0)
     v_k = v_k.flip(1)
     if ev_k.numel() == 0 or float(ev_k[0].item()) <= 1e-24:
@@ -334,22 +384,26 @@ def _primal_subspace_and_moments(
     device: torch.device,
 ) -> dict:
     """Unified all-G primal regulator-subspace decomposition and exact trace/Frobenius bulk moments (zero gene-count switches!)."""
+    torch = ops_for(device)
     g = int(active.numel())
     g_act = int(active.sum().item())
     t = int(tf.numel())
     use_f32 = (g > 4096) or ((g > 1800) and (device.type == "cuda"))
     if use_f32:
-        act_f = active.to(torch.float32)
-        c_gpu = gram_src.to(device=device, dtype=torch.float32)
-        c_gpu.mul_(act_f[:, None])
-        c_gpu.mul_(act_f[None, :])
-        c_diag = torch.diagonal(c_gpu).double()
+        act_f = active.to(work_dtype(torch))
+        c_gpu = gram_src.to(device=device, dtype=work_dtype(torch))
+        if g_act < g:
+            if c_gpu is gram_src:
+                c_gpu = c_gpu.clone()
+            c_gpu.mul_(act_f[:, None])
+            c_gpu.mul_(act_f[None, :])
+        c_diag = torch.diagonal(c_gpu).double().clone()
         c2_diag = torch.zeros(g, dtype=torch.float64, device=device)
         for j0 in range(0, g, 2048):
             sl = slice(j0, min(j0 + 2048, g))
             c2_diag[sl] = c_gpu[sl, :].square().sum(dim=1, dtype=torch.float64)
         c_tf = c_gpu[tf, :].double()
-        c2_tf = (c_gpu[tf, :] @ c_gpu).double()
+        c2_tf = (c_tf.to(c_gpu.dtype) @ c_gpu).double()
     else:
         act_d = active.to(torch.float64)
         c_gpu = gram_src.to(device=device, dtype=torch.float64) * (act_d[:, None] * act_d[None, :])
@@ -427,11 +481,11 @@ def _primal_subspace_and_moments(
         del b0
         if q_sub.shape[1] > 0:
             for _ in range(6):
-                aq = (c_gpu @ q_sub.float()).double() if use_f32 else (c_gpu @ q_sub)
+                aq = (c_gpu @ q_sub.to(work_dtype(torch))).double() if use_f32 else (c_gpu @ q_sub)
                 q_sub = _det_orthonormal_cols(aq, r_sub)
                 del aq
-            aq = (c_gpu @ q_sub.float()).double() if use_f32 else (c_gpu @ q_sub)
-            ray = 0.5 * ((q_sub.T @ aq) + (q_sub.T @ aq).T)
+            aq = (c_gpu @ q_sub.to(work_dtype(torch))).double() if use_f32 else (c_gpu @ q_sub)
+            ray = _symmetric(q_sub.T @ aq)
             del aq
             ev_r, w_r = torch.linalg.eigh(ray)
             ev_k = ev_r.clamp_min(0.0).flip(0)
@@ -487,6 +541,7 @@ def _dual_subspace_and_moments(
 
     Computes the identical mathematical quantities as `_primal_subspace_and_moments(Z^T Z)` in O(M^2 G) operations.
     """
+    torch = ops_for(device)
     m_rows, g = int(z_src.shape[0]), int(active.numel())
     g_act = int(active.sum().item())
     t = int(tf.numel())
@@ -501,15 +556,15 @@ def _dual_subspace_and_moments(
     use_f32 = (g > 4096) or on_cpu_big
 
     if on_cpu_big:
-        act_c = active.cpu().to(torch.float32)
+        act_c = active.cpu().to(work_dtype(torch))
         tf_c = tf.cpu()
-        z_tf = z_src[:, tf_c].to(device=device, dtype=torch.float32) * active[tf].to(torch.float32)[None, :]
-        kd = torch.zeros((m_rows, m_rows), dtype=torch.float32, device=device)
+        z_tf = z_src[:, tf_c].to(device=device, dtype=work_dtype(torch)) * active[tf].to(work_dtype(torch))[None, :]
+        kd = torch.zeros((m_rows, m_rows), dtype=work_dtype(torch), device=device)
         c_diag = torch.zeros(g, dtype=torch.float64, device=device)
         c_tf = torch.zeros((t, g), dtype=torch.float64, device=device)
         for j0 in range(0, g, 4096):
             j1 = min(g, j0 + 4096)
-            zb = z_src[:, j0:j1].to(device=device, dtype=torch.float32) * act_c[j0:j1].to(device)[None, :]
+            zb = z_src[:, j0:j1].to(device=device, dtype=work_dtype(torch)) * act_c[j0:j1].to(device)[None, :]
             kd.addmm_(zb, zb.T)
             c_diag[j0:j1] = zb.square().sum(dim=0, dtype=torch.float64)
             c_tf[:, j0:j1] = (z_tf.T @ zb).double()
@@ -521,7 +576,7 @@ def _dual_subspace_and_moments(
         c2_tf = torch.zeros((t, g), dtype=torch.float64, device=device)
         for j0 in range(0, g, 4096):
             j1 = min(g, j0 + 4096)
-            zb = z_src[:, j0:j1].to(device=device, dtype=torch.float32) * act_c[j0:j1].to(device)[None, :]
+            zb = z_src[:, j0:j1].to(device=device, dtype=work_dtype(torch)) * act_c[j0:j1].to(device)[None, :]
             kzb = kd @ zb
             c2_diag[j0:j1] = (kzb * zb).sum(dim=0, dtype=torch.float64)
             c2_tf[:, j0:j1] = (ztf_kd @ zb).double()
@@ -529,32 +584,38 @@ def _dual_subspace_and_moments(
         del kd, ztf_kd
 
         def _apply_c(q_mat: torch.Tensor) -> torch.Tensor:
-            qf = q_mat.float()
-            zq = torch.zeros((m_rows, int(qf.shape[1])), dtype=torch.float32, device=device)
+            qf = q_mat.to(work_dtype(torch))
+            zq = torch.zeros((m_rows, int(qf.shape[1])), dtype=work_dtype(torch), device=device)
             for j0 in range(0, g, 4096):
                 j1 = min(g, j0 + 4096)
-                zb = z_src[:, j0:j1].to(device=device, dtype=torch.float32) * act_c[j0:j1].to(device)[None, :]
+                zb = z_src[:, j0:j1].to(device=device, dtype=work_dtype(torch)) * act_c[j0:j1].to(device)[None, :]
                 zq.addmm_(zb, qf[j0:j1])
                 del zb
             out_q = torch.zeros((g, int(qf.shape[1])), dtype=torch.float64, device=device)
             for j0 in range(0, g, 4096):
                 j1 = min(g, j0 + 4096)
-                zb = z_src[:, j0:j1].to(device=device, dtype=torch.float32) * act_c[j0:j1].to(device)[None, :]
+                zb = z_src[:, j0:j1].to(device=device, dtype=work_dtype(torch)) * act_c[j0:j1].to(device)[None, :]
                 out_q[j0:j1] = (zb.T @ zq).double()
                 del zb
             del zq
             return out_q
     else:
-        dt_z = torch.float32 if use_f32 else torch.float64
+        dt_z = work_dtype(torch) if use_f32 else torch.float64
         zm = z_src.to(device=device, dtype=dt_z) * active.to(dt_z)[None, :]
         c_diag = zm.square().sum(dim=0, dtype=torch.float64)
-        kd = 0.5 * ((zm @ zm.T) + (zm @ zm.T).T)
-        k_zm = kd @ zm
-        c2_diag = (k_zm * zm).sum(dim=0, dtype=torch.float64)
-        ztf = zm[:, tf]
-        c_tf = (ztf.T @ zm).double()
-        c2_tf = (ztf.T @ k_zm).double()
-        del k_zm, ztf
+        kd = _symmetric(zm @ zm.T)
+        split = is_native(device) and m_rows <= 1024
+        if split:
+            # Frobenius norm is invariant under exchanging Z'Z and ZZ'.
+            tr_tot = float(c_diag.sum().item())
+            f2_tot = float(kd.square().sum().item())
+        else:
+            k_zm = kd @ zm
+            c2_diag = (k_zm * zm).sum(dim=0, dtype=torch.float64)
+            ztf = zm[:, tf]
+            c_tf = (ztf.T @ zm).double()
+            c2_tf = (ztf.T @ k_zm).double()
+            del k_zm, ztf
         r_sub = min(max(g_act, 1), 128)
         if m_rows <= 1024:
             ev_kd, u_kd = _fast_eigh(0.5 * (kd.double() + kd.double().T))
@@ -571,12 +632,17 @@ def _dual_subspace_and_moments(
                 ev_k = torch.zeros(0, dtype=torch.float64, device=device)
                 vk = torch.zeros((g, 0), dtype=torch.float64, device=device)
                 b_bulk = 2.0
+            if split:
+                c_diag, c2_diag, c_tf, c2_tf = torch.bulk_moments(
+                    zm, ev_kd, u_kd, len(ev_k), tf
+                )
             del zm, ev_kd, u_kd
             m_min = min(max(n_obs, 1), max(g_act, 1))
             r_have = min(int(ev_k.numel()), m_min)
             m_rem = max(m_min - r_have, 0)
-            tr_tot = float(c_diag.sum().item())
-            f2_tot = float(c2_diag.sum().item())
+            if not split:
+                tr_tot = float(c_diag.sum().item())
+                f2_tot = float(c2_diag.sum().item())
             if m_rem > 0:
                 s1_rem = max(tr_tot - float(ev_k[:r_have].sum().item()), 1e-8 * m_rem)
                 mu1 = s1_rem / float(m_rem)
@@ -591,6 +657,7 @@ def _dual_subspace_and_moments(
             ev_full = torch.cat([torch.zeros(n_zeros, dtype=torch.float64, device=device), ev_bulk, ev_k[:r_have].flip(0)], dim=0)
             return {
                 "ev_full": ev_full, "ev_k": ev_k, "vk": vk, "b_bulk": b_bulk,
+                "split": split,
                 "c_diag": c_diag, "c2_diag": c2_diag, "c_tf": c_tf, "c2_tf": c2_tf,
             }
         del kd
@@ -600,7 +667,7 @@ def _dual_subspace_and_moments(
             return (zm.T @ (zm @ qz)).double()
 
     r_sub = min(max(g_act, 1), 128)
-    dt_b = torch.float32 if use_f32 else torch.float64
+    dt_b = work_dtype(torch) if use_f32 else torch.float64
     c_tf_T = c_tf.T.to(dt_b)
     p_ones = active.to(dt_b)[:, None]
     p_c2 = ((c2_diag - c2_diag.mean()) * active.to(torch.float64)).to(dt_b)[:, None]
@@ -623,7 +690,7 @@ def _dual_subspace_and_moments(
             q_sub = _det_orthonormal_cols(aq, r_sub)
             del aq
         aq = _apply_c(q_sub)
-        ray = 0.5 * ((q_sub.T @ aq) + (q_sub.T @ aq).T)
+        ray = _symmetric(q_sub.T @ aq)
         del aq
         ev_r, w_r = torch.linalg.eigh(ray)
         ev_k = ev_r.clamp_min(0.0).flip(0)
@@ -669,6 +736,7 @@ def _dual_subspace_and_moments(
 
 def _eval_primal_subspace_chebyshev(cache: dict, active: torch.Tensor, tf: torch.Tensor, fn_eval, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
     """Evaluate f(C_act) on regulator rows and diagonal from cached unified subspace + 3-node Chebyshev bulk."""
+    torch = ops_for(device)
     g = int(active.numel())
     t = int(tf.numel())
     ev_k, vk, b_bulk = cache["ev_k"], cache["vk"], cache["b_bulk"]
@@ -709,7 +777,9 @@ def _eval_primal_subspace_chebyshev(cache: dict, active: torch.Tensor, tf: torch
 
     if ev_k.numel() > 0:
         f_sp = fn_eval(ev_k)
-        p_sp = c0 + c1 * ev_k + c2 * (ev_k * ev_k)
+        # The constant acts on every active coordinate. Once the other
+        # moments have been split, only this term overlaps the exact block.
+        p_sp = c0 if cache.get("split", False) else c0 + c1 * ev_k + c2 * (ev_k * ev_k)
         diff_sp = f_sp - p_sp
         op_tf = op_tf + ((vk[tf, :] * diff_sp[None, :]) @ vk.T)
         op_diag = op_diag + ((vk * vk) @ diff_sp)
@@ -737,6 +807,7 @@ def _woodbury_precision(
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Woodbury shrunk precision slice and full diagonal via unified subspace-Chebyshev operator."""
+    torch = ops_for(device)
     t = int(tf.numel())
     th_tf, d_th = _eval_primal_subspace_chebyshev(
         vec, active, tf, lambda x: 1.0 / ((1.0 - lam) * x + lam), device=device
@@ -759,6 +830,7 @@ def _whiten_cross_corr(
     device: torch.device,
 ) -> torch.Tensor:
     """Spectral whitened correlation rw_h via unified subspace-Chebyshev operator."""
+    torch = ops_for(device)
     t = int(tf.numel())
     cov_tf, d_sq = _eval_primal_subspace_chebyshev(
         vec, active, tf, lambda x: x * (((1.0 - lam) * x + lam).pow(-2.0 * power)), device=device
@@ -772,7 +844,10 @@ def _whiten_cross_corr(
 
 def _extract_rtt_rtg(rep, active: torch.Tensor, tf: torch.Tensor, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Extract (R_TT, R_TG, diag_C) in O(T * G) without allocating a second G x G matrix."""
+    torch = ops_for(device)
     is_gram, mat = _unpack_rep(rep, device)
+    if device is CPU:
+        return torch.regulator_moments(is_gram, mat, active, tf)
     if is_gram:
         tf_c = tf.cpu() if mat.device.type == "cpu" else tf
         r_tt = mat[tf_c][:, tf_c].to(device=device, dtype=torch.float64)
@@ -783,7 +858,7 @@ def _extract_rtt_rtg(rep, active: torch.Tensor, tf: torch.Tensor, device: torch.
     z = mat.to(device)
     zm = z * active.to(z.dtype)[None, :]; del z
     if zm.numel() > 25_000_000:
-        zf = zm.float(); del zm
+        zf = zm.to(work_dtype(torch)); del zm
         ztf = zf[:, tf]
         r_tt = (ztf.T @ ztf).double(); r_tt = 0.5 * (r_tt + r_tt.T)
         r_tg = (ztf.T @ zf).double()
@@ -806,9 +881,10 @@ def _solve_subspace_partial_from_rtt(
     prior_mask_t: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Regulator-subspace partial correlation with strict prior_mask isolation per target column."""
+    torch = ops_for(r_tt)
     dev = r_tt.device
     t, g = r_tg.shape
-    use_f32_ch = (dev.type == "cuda") and (t > 512)
+    use_f32_ch = (dev.type == "cuda") and work_dtype(torch)==torch.float32 and (t > 512)
     if use_f32_ch and (prior_mask_t is None or bool(prior_mask_t.all())):
         eye_f = torch.eye(t, dtype=torch.float32, device=dev)
         a_f = (1.0 - lam) * r_tt.float() + lam * eye_f
@@ -834,6 +910,12 @@ def _solve_subspace_partial_from_rtt(
             p_mat[:, tf] = p_tt
             p_mat[torch.arange(t, device=dev), tf] = 0.0
             return p_mat, dt_full
+    if is_native(dev) and (prior_mask_t is None or bool(prior_mask_t.all())):
+        a_full = (1.0 - lam) * r_tt
+        a_full.diagonal().add_(lam).add_(1e-10)
+        factor = torch.positive_factor(a_full)
+        del a_full
+        return torch.inverse_partial(factor, r_tg, tf, 1.0 - lam)
     eye_full = torch.eye(t, dtype=torch.float64, device=dev)
     a_full = (1.0 - lam) * r_tt + lam * eye_full
     chol_full = torch.linalg.cholesky(a_full + 1e-10 * eye_full)
@@ -903,12 +985,20 @@ def _oas_tf_partial_and_diag(
     n_obs: int,
     device: torch.device,
     prior_mask_t: Optional[torch.Tensor] = None,
+    moments=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    torch = ops_for(device)
     t = int(tf.numel())
-    r_tt, r_tg, _ = _extract_rtt_rtg(rep, active, tf, device)
-    ev_t = (torch.linalg.eigvalsh(r_tt.cpu()).to(device) if (device.type == "cuda" and int(r_tt.shape[0]) > 256) else torch.linalg.eigvalsh(r_tt)).clamp_min(0.0)
-    tr_t = float(ev_t.sum().item())
-    tr2_t = float((ev_t * ev_t).sum().item())
+    r_tt, r_tg, _ = _extract_rtt_rtg(rep, active, tf, device) if moments is None else moments
+    if is_native(device):
+        # The eigenvalue moments of a symmetric Gram equal the trace and
+        # the squared Frobenius norm. No eigenvectors or spectrum required.
+        tr_t = float(torch.diagonal(r_tt).sum().item())
+        tr2_t = float(r_tt.square().sum().item())
+    else:
+        ev_t = (torch.linalg.eigvalsh(r_tt.cpu()).to(device) if (device.type == "cuda" and int(r_tt.shape[0]) > 256) else torch.linalg.eigvalsh(r_tt)).clamp_min(0.0)
+        tr_t = float(ev_t.sum().item())
+        tr2_t = float((ev_t * ev_t).sum().item())
     if t > 1 and tr2_t > (tr_t * tr_t) / t + 1e-12:
         num = (1.0 - 2.0 / t) * tr2_t + tr_t * tr_t
         den = (float(n_obs) + 1.0 - 2.0 / t) * (tr2_t - (tr_t * tr_t) / t)
@@ -916,11 +1006,15 @@ def _oas_tf_partial_and_diag(
     else:
         lam_oas = float(t) / float(max(n_obs + t, 1))
     p_oas, _ = _solve_subspace_partial_from_rtt(r_tt, r_tg, tf, lam=lam_oas, prior_mask_t=prior_mask_t)
-    _, d05_tf = _solve_subspace_partial_from_rtt(r_tt, r_tg, tf, lam=0.05, prior_mask_t=None)
+    if is_native(device):
+        d05_tf = torch.ridge_diagonal(r_tt, .05)
+    else:
+        _, d05_tf = _solve_subspace_partial_from_rtt(r_tt, r_tg, tf, lam=0.05, prior_mask_t=None)
     return p_oas, d05_tf
 
 
 def _rcw_hub_abs_valid(m: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    torch = ops_for(m)
     a = torch.where(valid, m.abs(), 0.0)
     r_cnt = valid.sum(dim=1, keepdim=True).clamp_min(1).to(torch.float64)
     c_cnt = valid.sum(dim=0, keepdim=True).clamp_min(1).to(torch.float64)
@@ -930,6 +1024,9 @@ def _rcw_hub_abs_valid(m: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
 
 
 def _rms_norm_valid(m: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    torch = ops_for(m)
+    if is_native(m.device):
+        return torch.normalize_rms(m, valid, inplace=False)
     v_cnt = valid.sum().clamp_min(1).to(torch.float64)
     mv = torch.where(valid, m, 0.0)
     rms = torch.sqrt((mv * mv).sum() / v_cnt)
@@ -967,6 +1064,7 @@ def _krylov_non_tf_spikes(
     seeded from `G_nt` (100% row- and column-permutation invariant!), estimates bulk variance from the
     spike-deflated trace `(tr(G_nn) - sum_top) / (ms - r_top)`, frees `G_nn`, and projects onto all genes in tiles!
     """
+    torch = ops_for(device)
     gn = int(ntf_idx.numel())
     g_all = int(active.numel())
     ms = min(n_obs, gn)
@@ -979,26 +1077,26 @@ def _krylov_non_tf_spikes(
     ntf_c = ntf_idx.cpu() if gram_src.device.type == "cpu" else ntf_idx
     tf_c = tf_idx.cpu() if gram_src.device.type == "cpu" else tf_idx
     use_f32 = (gn > 4096) or ((gn > 1024) and (device.type == "cuda"))
-    dt_g = torch.float32 if use_f32 else torch.float64
+    dt_g = work_dtype(torch) if use_f32 else torch.float64
 
     g_nn = gram_src[ntf_c][:, ntf_c].to(device=device, dtype=dt_g)
     if gn <= 4096:
-        if use_f32:
+        if use_f32 and work_dtype(torch)==torch.float32:
             g_sym = 0.5 * (g_nn + g_nn.T)
             del g_nn
             ev_all, v_all = torch.linalg.eigh(g_sym)
+            median_ev = _spectrum_center(ev_all, ms)
             del g_sym
             ev_r = ev_all.double().clamp_min(0.0).flip(0)
             v_all = v_all.flip(1)
         else:
             g_sym = 0.5 * (g_nn.double() + g_nn.double().T)
             del g_nn
-            ev_all, v_all = _fast_eigh(g_sym)
+            ev_all, v_all, median_ev = _leading_eigh(g_sym, 96, ms)
             del g_sym
             ev_r = ev_all.clamp_min(0.0).flip(0)
             v_all = v_all.flip(1)
-        ev_top = ev_r[:ms] if ev_r.numel() >= ms else torch.cat([ev_r, torch.zeros(ms - ev_r.numel(), device=device, dtype=torch.float64)])
-        tau_s = om * math.sqrt(max(float(_det_median(ev_top).item()), 1e-8))
+        tau_s = om * math.sqrt(max(median_ev, 1e-8))
         ks_eff = min(int((ev_r[:ms].sqrt() > tau_s).sum().item()), 96, max(1, ms - 2))
         if ks_eff <= 0:
             del v_all
@@ -1027,15 +1125,15 @@ def _krylov_non_tf_spikes(
             del g_nn
             return torch.zeros(0, dtype=torch.float64, device=device), torch.zeros((0, g_all), dtype=torch.float64, device=device), torch.tensor(1.0, dtype=torch.float64, device=device)
         for _ in range(6):
-            aq = (g_nn @ q_sub.float()).double() if use_f32 else (g_nn @ q_sub)
+            aq = (g_nn @ q_sub.to(work_dtype(torch))).double() if use_f32 else (g_nn @ q_sub)
             q_sub = _det_orthonormal_cols(aq, r_target)
             del aq
             if q_sub.shape[1] == 0:
                 del g_nn
                 return torch.zeros(0, dtype=torch.float64, device=device), torch.zeros((0, g_all), dtype=torch.float64, device=device), torch.tensor(1.0, dtype=torch.float64, device=device)
-        aq = (g_nn @ q_sub.float()).double() if use_f32 else (g_nn @ q_sub)
+        aq = (g_nn @ q_sub.to(work_dtype(torch))).double() if use_f32 else (g_nn @ q_sub)
         del g_nn
-        ray = 0.5 * ((q_sub.T @ aq) + (q_sub.T @ aq).T)
+        ray = _symmetric(q_sub.T @ aq)
         del aq
         ev_r, w_r = torch.linalg.eigh(ray)
         ev_r = ev_r.clamp_min(0.0).flip(0)
@@ -1056,7 +1154,7 @@ def _krylov_non_tf_spikes(
 
     # Tile projection vk^T @ gram_src[ntf_c, sl] in 4,096-column chunks (< 320 MB VRAM!)
     utr = torch.empty((ks_eff, g_all), dtype=torch.float64, device=device)
-    vk_f = vk.float() if use_f32 else vk
+    vk_f = vk.to(work_dtype(torch)) if use_f32 else vk
     act_d = active.to(torch.float64)
     for j0 in range(0, g_all, 4096):
         sl = slice(j0, min(j0 + 4096, g_all))
@@ -1070,6 +1168,7 @@ def _krylov_non_tf_spikes(
 
 def _loo_gcv_lava_gram(rep_lg, active: torch.Tensor, tf: torch.Tensor, n_obs: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
     """Gavish-Donoho non-regulator confounder deconvolution, leave-one-out GCV ridge, and CAR scores (<= 1.8 GiB VRAM at G=20k!)."""
+    torch = ops_for(device)
     g = int(active.numel())
     t = int(tf.numel())
     r_tt, r_tg, dc = _extract_rtt_rtg(rep_lg, active, tf, device)
@@ -1093,20 +1192,19 @@ def _loo_gcv_lava_gram(rep_lg, active: torch.Tensor, tf: torch.Tensor, n_obs: in
             z_ntf = zm[:, ntf_idx]
             m_rows = int(zm.shape[0])
             if gn <= m_rows:
-                gram_full = 0.5 * ((zm.T @ zm) + (zm.T @ zm).T)
+                gram_full = _symmetric(zm.T @ zm)
                 sk, utr, tau_s_t = _krylov_non_tf_spikes(gram_full, ntf_idx, tf, active, n_obs, device)
                 tau_s = float(tau_s_t.item())
                 del gram_full
             else:
-                gram_n = (z_ntf.float() @ z_ntf.float().T).double() if (m_rows * gn) > 15_000_000 else (z_ntf.double() @ z_ntf.double().T)
+                gram_n = (z_ntf.to(work_dtype(torch)) @ z_ntf.to(work_dtype(torch)).T).double() if (m_rows * gn) > 15_000_000 else (z_ntf.double() @ z_ntf.double().T)
                 gram_n = 0.5 * (gram_n + gram_n.T)
-                ev_n, v_n = _fast_eigh(gram_n)
+                ev_n, v_n, median_ev = _leading_eigh(gram_n, 96, min(n_obs, gn))
                 ev_n, v_n = ev_n.clamp_min(0.0).flip(0), v_n.flip(1)
                 ms = min(n_obs, gn)
                 bmp = float(ms) / float(max(n_obs, gn))
                 om = 0.56 * (bmp ** 3) - 0.95 * (bmp ** 2) + 1.82 * bmp + 1.43
-                ev_top = ev_n[:ms] if ev_n.numel() >= ms else torch.cat([ev_n, torch.zeros(ms - ev_n.numel(), device=device, dtype=torch.float64)])
-                tau_s = om * math.sqrt(max(float(_det_median(ev_top).item()), 1e-8))
+                tau_s = om * math.sqrt(max(median_ev, 1e-8))
                 ks = min(int((ev_n[:ms].sqrt() > tau_s).sum().item()), 96)
                 if 0 < ks < ms - 1:
                     sk = ev_n[:ks].clamp_min(1e-12).sqrt()
@@ -1118,7 +1216,7 @@ def _loo_gcv_lava_gram(rep_lg, active: torch.Tensor, tf: torch.Tensor, n_obs: in
 
         if sk.numel() > 0:
             utr_tf = utr[:, tf]
-            ev_rt, v_rt = _fast_eigh(r_tt)
+            ev_rt, v_rt = evt_c, vt_c
             inv_rt = torch.where(ev_rt > 1e-8, 1.0 / ev_rt.clamp_min(1e-8), 0.0)
             r2_j = (((utr_tf @ v_rt).square()) * inv_rt[None, :]).sum(dim=1).clamp(0.0, 1.0)
             ut2 = utr_tf.square()
@@ -1145,35 +1243,43 @@ def _loo_gcv_lava_gram(rep_lg, active: torch.Tensor, tf: torch.Tensor, n_obs: in
     perp = (dc - uty2.sum(dim=0)).clamp_min(0.0)
     s_med = float(_det_median(s2[pos]).item()) if bool(pos.any()) else 1.0
     alphas = torch.logspace(-2.5, 3.0, 24, device=device, dtype=torch.float64) * s_med
-    gcv_mat = torch.empty((24, g), device=device, dtype=torch.float64)
     neff = float(n_obs)
-    for ki, a in enumerate(alphas):
-        sh2 = (a / (s2 + a)).square()
-        rss = perp + (sh2[:, None] * uty2).sum(dim=0)
-        df = float((s2 / (s2 + a)).sum().item())
-        gap = max(1.0 - df / max(neff, 1.0), 1e-3)
-        gcv_mat[ki] = rss / (gap * gap) if df < neff - 1e-3 else torch.full_like(rss, 1e30)
+    if is_native(device):
+        gcv_mat = torch.gcv_grid(s2, alphas, uty2, perp, neff)
+    else:
+        gcv_mat = torch.empty((24, g), device=device, dtype=torch.float64)
+        for ki, a in enumerate(alphas):
+            sh2 = (a / (s2 + a)).square()
+            rss = perp + (sh2[:, None] * uty2).sum(dim=0)
+            df = float((s2 / (s2 + a)).sum().item())
+            gap = max(1.0 - df / max(neff, 1.0), 1e-3)
+            gcv_mat[ki] = rss / (gap * gap) if df < neff - 1e-3 else torch.full_like(rss, 1e30)
     lg_m = gcv_mat.clamp_min(1e-30).log()
     w_gm = torch.softmax(-24.0 * (lg_m - lg_m.amin(dim=0, keepdim=True)), dim=0)
     ba = torch.exp((w_gm * alphas.log()[:, None]).sum(dim=0))
     w_gcv = v_e @ (vty / (s2[:, None] + ba[None, :] + 1e-12))
 
+    del uty2, r_tg, r_tt, gcv_mat, lg_m, w_gm
     if t > 1:
         v2 = v_e.square()
         vtb = vty[:, tf]
-        gcv_m = torch.empty((24, t), device=device, dtype=torch.float64)
-        for ki, a in enumerate(alphas):
-            inv_sa = 1.0 / (s2 + a + 1e-12)
-            p_jj = (v2 * inv_sa[None, :]).sum(dim=1).clamp_min(1e-12)
-            q_jj = (v2 * inv_sa.square()[None, :]).sum(dim=1)
-            c_k = vtb * inv_sa[:, None]
-            w_j = (v_e.T * c_k).sum(dim=0)
-            c_loo = c_k - (v_e.T * (inv_sa[:, None] * (w_j / p_jj)[None, :]))
-            inv_s2 = torch.where(s2 > (1e-10 * s2[-1].clamp_min(1e-30)), 1.0 / s2.clamp_min(1e-30), 0.0)
-            rss_l = ((s2[:, None] * c_loo - vtb).square() * inv_s2[:, None]).sum(dim=0)
-            df_l = float(t - 1) - a * (inv_sa.sum() - q_jj / p_jj)
-            rg = 1.0 - df_l / max(neff, 1.0)
-            gcv_m[ki] = torch.where(rg > 1e-4, rss_l / rg.clamp_min(1e-3).square(), torch.full_like(rss_l, 1e30))
+        del vty
+        if is_native(device):
+            gcv_m = torch.gcv_regulator_grid(s2, alphas, v_e, v2, vtb, neff)
+        else:
+            gcv_m = torch.empty((24, t), device=device, dtype=torch.float64)
+            for ki, a in enumerate(alphas):
+                inv_sa = 1.0 / (s2 + a + 1e-12)
+                p_jj = (v2 * inv_sa[None, :]).sum(dim=1).clamp_min(1e-12)
+                q_jj = (v2 * inv_sa.square()[None, :]).sum(dim=1)
+                c_k = vtb * inv_sa[:, None]
+                w_j = (v_e.T * c_k).sum(dim=0)
+                c_loo = c_k - (v_e.T * (inv_sa[:, None] * (w_j / p_jj)[None, :]))
+                inv_s2 = torch.where(s2 > (1e-10 * s2[-1].clamp_min(1e-30)), 1.0 / s2.clamp_min(1e-30), 0.0)
+                rss_l = ((s2[:, None] * c_loo - vtb).square() * inv_s2[:, None]).sum(dim=0)
+                df_l = float(t - 1) - a * (inv_sa.sum() - q_jj / p_jj)
+                rg = 1.0 - df_l / max(neff, 1.0)
+                gcv_m[ki] = torch.where(rg > 1e-4, rss_l / rg.clamp_min(1e-3).square(), torch.full_like(rss_l, 1e30))
         lg_mt = gcv_m.clamp_min(1e-30).log()
         w_gmt = torch.softmax(-24.0 * (lg_mt - lg_mt.amin(dim=0, keepdim=True)), dim=0)
         bam = torch.exp((w_gmt * alphas.log()[:, None]).sum(dim=0))
@@ -1184,6 +1290,8 @@ def _loo_gcv_lava_gram(rep_lg, active: torch.Tensor, tf: torch.Tensor, n_obs: in
         c_loo = c_k - (v_e.T * (inv_b * (w_j / p_jj)[None, :]))
         wm = v_e @ c_loo
         wm.fill_diagonal_(0.0)
+        if work_dtype(torch)==torch.float64:
+            wm = torch.refine_deleted(xtx, xty[:, tf], v_e, inv_b, p_jj, bam + 1.e-12, wm)
         w_gcv[:, tf] = wm
     w_gcv[torch.arange(t, device=device), tf] = 0.0
     return w_gcv, w_car
@@ -1199,6 +1307,7 @@ def _deconfound_rep_sq(
     device: torch.device,
 ) -> Tuple[object, torch.Tensor, float]:
     """Deconfound root-rate representation of non-regulator macro-lineage modes and return (rep_dec, dc_clean, rho_macro)."""
+    torch = ops_for(device)
     g = int(active.numel())
     dc_clean = torch.ones(g, dtype=torch.float64, device=device)
     if w_disc <= 1e-3:
@@ -1222,22 +1331,21 @@ def _deconfound_rep_sq(
     else:
         zm_dual = mat_sq.to(device) * active.to(mat_sq.dtype)[None, :]
         ztf_d = zm_dual[:, tf].double()
-        r_tt0 = 0.5 * ((ztf_d.T @ ztf_d) + (ztf_d.T @ ztf_d).T)
+        r_tt0 = _symmetric(ztf_d.T @ ztf_d)
         del ztf_d
         z_ntf = zm_dual[:, ntf_idx]
         m_rows = int(zm_dual.shape[0])
         gn_d = int(ntf_idx.numel())
         if m_rows < gn_d:
-            kd = (z_ntf.float() @ z_ntf.float().T).double() if (m_rows * gn_d) > 15_000_000 else (z_ntf.double() @ z_ntf.double().T)
+            kd = (z_ntf.to(work_dtype(torch)) @ z_ntf.to(work_dtype(torch)).T).double() if (m_rows * gn_d) > 15_000_000 else (z_ntf.double() @ z_ntf.double().T)
             kd = 0.5 * (kd + kd.T)
-            ev_n, u_n = _fast_eigh(kd)
+            ev_n, u_n, median_ev = _leading_eigh(kd, 96, min(n_obs, gn_d))
             del kd
             ev_n, u_n = ev_n.clamp_min(0.0).flip(0), u_n.flip(1)
             ms = min(n_obs, gn_d)
             bmp = float(ms) / float(max(n_obs, gn_d))
             om = 0.56 * (bmp ** 3) - 0.95 * (bmp ** 2) + 1.82 * bmp + 1.43
-            ev_top = ev_n[:ms] if ev_n.numel() >= ms else torch.cat([ev_n, torch.zeros(ms - ev_n.numel(), device=device, dtype=torch.float64)])
-            tau_s = om * math.sqrt(max(float(_det_median(ev_top).item()), 1e-8))
+            tau_s = om * math.sqrt(max(median_ev, 1e-8))
             ks = min(int((ev_n[:ms].sqrt() > tau_s).sum().item()), 96, max(1, ms - 2))
             if ks > 0:
                 sk = ev_n[:ks].clamp_min(1e-12).sqrt()
@@ -1248,7 +1356,7 @@ def _deconfound_rep_sq(
                 utr = torch.zeros((0, g), dtype=torch.float64, device=device)
             del u_n
         else:
-            gram_full = 0.5 * ((zm_dual.double().T @ zm_dual.double()) + (zm_dual.double().T @ zm_dual.double()).T)
+            gram_full = _symmetric(zm_dual.double().T @ zm_dual.double())
             sk, utr, tau_s_t = _krylov_non_tf_spikes(gram_full, ntf_idx, tf, active, n_obs, device)
             tau_s = float(tau_s_t.item())
             del gram_full
@@ -1290,12 +1398,12 @@ def _deconfound_rep_sq(
         return ("dual_factor", z_dec.cpu() if z_dec.numel() > 12_000_000 else z_dec), dc_clean, rho_macro
 
     del uk_dual
-    if is_gram and g > 4096:
-        gram_out = mat_sq.float().clone()
+    if is_gram and mat_sq.device.type == "cpu" and g > 4096:
+        gram_out = mat_sq.to(work_dtype(torch)).clone()
         dc_raw = torch.diagonal(gram_out).to(device=device, dtype=torch.float64) - var_rem
         dc_clean = torch.where(active, dc_raw.clamp_min(1e-4), 1.0)
-        inv_dc_cpu = torch.where(active, dc_clean.rsqrt(), 0.0).cpu().float()
-        w_utr_cpu = (w_sh.sqrt()[:, None] * utr).cpu().float()
+        inv_dc_cpu = torch.where(active, dc_clean.rsqrt(), 0.0).cpu().to(work_dtype(torch))
+        w_utr_cpu = (w_sh.sqrt()[:, None] * utr).cpu().to(work_dtype(torch))
         del utr, zm_dual
         for i0 in range(0, g, 4096):
             sl = slice(i0, min(i0 + 4096, g))
@@ -1306,17 +1414,22 @@ def _deconfound_rep_sq(
 
     gram_base = mat_sq.to(device).double() if is_gram else (zm_dual.double().T @ zm_dual.double())
     del zm_dual
-    gram_sub = gram_base - (utr.T * w_sh[None, :]) @ utr
+    gram_sub = (torch.subtract_low_rank(gram_base, utr, w_sh) if is_native_cuda(device)
+                else gram_base - (utr.T * w_sh[None, :]) @ utr)
     del utr
     dc_clean = torch.where(active, torch.diagonal(gram_sub).clamp_min(1e-4), 1.0)
     inv_dc = torch.where(active, dc_clean.rsqrt(), 0.0)
-    gram_dec = gram_sub * (inv_dc[:, None] * inv_dc[None, :])
-    gram_dec = 0.5 * (gram_dec + gram_dec.T)
-    return ("primal_gram", gram_dec.cpu()), dc_clean, rho_macro
+    if is_native_cuda(device):
+        gram_dec = torch.normalize_symmetric(gram_sub, inv_dc)
+    else:
+        gram_dec = gram_sub * (inv_dc[:, None] * inv_dc[None, :])
+        gram_dec = 0.5 * (gram_dec + gram_dec.T)
+    return ("primal_gram", gram_dec if is_native_cuda(device) and mat_sq.device is device else gram_dec.cpu()), dc_clean, rho_macro
 
 
 def _rcw_pure_mult_valid(m: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     """Multiplicative regulator-target hub specificity with per-regulator dispersion scaling."""
+    torch = ops_for(m)
     a = torch.where(valid, m.abs(), 0.0)
     rc = valid.sum(dim=1, keepdim=True).clamp_min(1).to(torch.float64)
     cc = valid.sum(dim=0, keepdim=True).clamp_min(1).to(torch.float64)
@@ -1330,18 +1443,21 @@ def _rcw_pure_mult_valid(m: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
 
 def _huber_cauchy_irls_fast(v_mat: torch.Tensor, y_mat: torch.Tensor, max_iter: int = 16) -> torch.Tensor:
     """Batched 50%-breakdown Huber-warm-started Cauchy IRLS for Schur confounder loading recovery."""
+    torch = ops_for(v_mat)
     t, _ = y_mat.shape
     k = v_mat.shape[1]
     if k == 0 or t == 0:
         return torch.zeros((t, k), dtype=torch.float64, device=y_mat.device)
-    vf = v_mat.float()
-    yf = y_mat.float()
+    vf = v_mat.to(work_dtype(torch))
+    yf = y_mat.to(work_dtype(torch))
     vtv = vf.T @ vf
     tr_vk = max(float(torch.diagonal(vtv).mean().item()), 1e-6)
-    eye_k = (1e-5 * tr_vk) * torch.eye(k, dtype=torch.float32, device=y_mat.device)
+    eye_k = (1e-5 * tr_vk) * torch.eye(k, dtype=work_dtype(torch), device=y_mat.device)
     vt_pinv = torch.linalg.solve(vtv + eye_k, vf.T)
-    omega_out = torch.empty((t, k), dtype=torch.float32, device=y_mat.device)
+    omega_out = torch.empty((t, k), dtype=work_dtype(torch), device=y_mat.device)
     t_blk = max(1, min(t, 256))
+    products = torch.WeightedGram(vf) if y_mat.device is CPU else None
+    packed = torch.WeightedGram(vf) if getattr(y_mat.device, "native", False) and k <= 96 else None
     for t0 in range(0, t, t_blk):
         t1 = min(t, t0 + t_blk)
         yb = yf[t0:t1]
@@ -1351,16 +1467,38 @@ def _huber_cauchy_irls_fast(v_mat: torch.Tensor, y_mat: torch.Tensor, max_iter: 
             resid = yb - omega @ vf.T
             med = _det_median(resid, dim=1, keepdim=True)
             mad = (_det_median((resid - med).abs(), dim=1, keepdim=True) * float(1.0 / ndtri(0.75))).clamp_min(1e-5)
-            if it < 4:
+            if products is not None:
+                u = w = resid
+                if it < 4:
+                    np.abs(w, out=w)
+                    w /= 1.345 * mad
+                    np.maximum(w, 1., out=w)
+                else:
+                    w /= 2.385 * mad
+                    np.square(w, out=w)
+                    w += 1.
+                np.reciprocal(w, out=w)
+            elif it < 4:
                 u = resid.abs() / (1.345 * mad)
                 w = torch.where(u <= 1.0, 1.0, 1.0 / u.clamp_min(1e-5))
             else:
                 u = resid / (2.385 * mad)
                 w = 1.0 / (1.0 + u * u)
-            vw = vf.unsqueeze(0) * w.unsqueeze(2)
-            a_sys = torch.bmm(vw.transpose(1, 2), v_exp) + eye_k.unsqueeze(0)
-            b_sys = torch.bmm(vw.transpose(1, 2), yb.unsqueeze(2)).squeeze(2)
-            omega_new = torch.linalg.solve(a_sys, b_sys)
+            # Keep the solver's stopping group intact: only the temporary
+            # weighted design is blocked, not the convergence criterion.
+            if packed is not None:
+                omega_new = packed.solve(w, yb, eye_k)
+            else:
+                if products is not None:
+                    a_sys, b_sys = products(w, yb, eye_k)
+                else:
+                    vw = vf.unsqueeze(0) * w.unsqueeze(2)
+                    a_sys = torch.bmm(vw.transpose(1, 2), v_exp) + eye_k.unsqueeze(0)
+                    b_sys = torch.bmm(vw.transpose(1, 2), yb.unsqueeze(2)).squeeze(2)
+                    del vw
+                omega_new = torch.linalg.solve(a_sys, b_sys)
+                del a_sys, b_sys
+            del w, u, resid
             if float((omega_new - omega).abs().max().item()) < 5e-5:
                 omega = omega_new
                 break
@@ -1379,6 +1517,7 @@ def schur_cate_partial_from_rep(
     protect_local_modules: bool = False,
     e_tf_bar: float = 1.0,
     e_rel: Optional[torch.Tensor] = None,
+    measured=None,
 ) -> Tuple[torch.Tensor, int]:
     """Frisch-Waugh-Lovell Schur residual confounder adjustment (Wang et al. 2017) partial correlation.
 
@@ -1386,6 +1525,7 @@ def schur_cate_partial_from_rep(
     regulator confounder loadings via 50%-breakdown Cauchy IRLS across non-regulator genes, and
     projects the recovered latent factors out of (C_TT, C_TG, diag_C) in closed form.
     """
+    torch = ops_for(device)
     is_gram, mat = _unpack_rep(rep_in, device)
     g = int(active.numel())
     t = int(tf.numel())
@@ -1394,7 +1534,12 @@ def schur_cate_partial_from_rep(
     ntf_idx = torch.where((~tf_mask) & active)[0]
     gn = int(ntf_idx.numel())
 
-    if is_gram:
+    eig_tt = None
+    if measured is not None:
+        g_tt, c_tg, dc, eig_tt = measured
+        c_tt = _symmetric(g_tt)
+        zm_ref = None if is_gram or mat.numel() > 60_000_000 else mat.to(device)
+    elif is_gram:
         tf_c = tf.cpu() if mat.device.type == "cpu" else tf
         c_tg = mat[tf_c, :].to(device=device, dtype=torch.float64) * active.to(torch.float64)[None, :]
         c_tt = 0.5 * (c_tg[:, tf] + c_tg[:, tf].T)
@@ -1404,37 +1549,37 @@ def schur_cate_partial_from_rep(
         if mat.device.type == "cpu" and mat.numel() > 60_000_000:
             zm_ref = None
             tf_c = tf.cpu()
-            ztf_f = mat[:, tf_c].to(device=device, dtype=torch.float32) * active[tf].to(torch.float32)[None, :]
+            ztf_f = mat[:, tf_c].to(device=device, dtype=work_dtype(torch)) * active[tf].to(work_dtype(torch))[None, :]
             c_tt = (ztf_f.T @ ztf_f).double()
             c_tt = 0.5 * (c_tt + c_tt.T)
             c_tg = torch.zeros((t, g), dtype=torch.float64, device=device)
             dc = torch.zeros(g, dtype=torch.float64, device=device)
-            act_c = active.cpu().to(torch.float32)
+            act_c = active.cpu().to(work_dtype(torch))
             for j0 in range(0, g, 4096):
                 j1 = min(g, j0 + 4096)
-                zb = mat[:, j0:j1].to(device=device, dtype=torch.float32) * act_c[j0:j1].to(device)[None, :]
+                zb = mat[:, j0:j1].to(device=device, dtype=work_dtype(torch)) * act_c[j0:j1].to(device)[None, :]
                 c_tg[:, j0:j1] = (ztf_f.T @ zb).double()
                 dc[j0:j1] = zb.square().sum(dim=0, dtype=torch.float64)
                 del zb
             del ztf_f
         elif mat.numel() > 25_000_000:
             zm_ref = mat.to(device) * active.to(mat.dtype)[None, :]
-            ztf_f = zm_ref[:, tf].float()
+            ztf_f = zm_ref[:, tf].to(work_dtype(torch))
             c_tt = (ztf_f.T @ ztf_f).double()
             c_tt = 0.5 * (c_tt + c_tt.T)
-            c_tg = (ztf_f.T @ zm_ref.float()).double()
-            dc = zm_ref.float().square().sum(dim=0, dtype=torch.float64)
+            c_tg = (ztf_f.T @ zm_ref.to(work_dtype(torch))).double()
+            dc = zm_ref.to(work_dtype(torch)).square().sum(dim=0, dtype=torch.float64)
             del ztf_f
         else:
             zm_ref = mat.to(device) * active.to(mat.dtype)[None, :]
             zm_d = zm_ref.double()
             ztf_d = zm_d[:, tf]
-            c_tt = 0.5 * ((ztf_d.T @ ztf_d) + (ztf_d.T @ ztf_d).T)
+            c_tt = _symmetric(ztf_d.T @ ztf_d)
             c_tg = ztf_d.T @ zm_d
             dc = zm_d.square().sum(dim=0)
             del zm_d, ztf_d
 
-    ev_t, v_t = _fast_eigh(c_tt)
+    ev_t, v_t = _fast_eigh(c_tt) if eig_tt is None else eig_tt
     s2 = ev_t.clamp_min(0.0)
     pos_t = s2 > (1e-8 * max(float(s2.max().item()) if s2.numel() > 0 else 1e-8, 1e-8))
     if gn < 3 or t == 0 or not bool(pos_t.any()):
@@ -1470,84 +1615,85 @@ def schur_cate_partial_from_rep(
     inv_rsd = 1.0 / r_sd
 
     used_krylov = False
+    extent = min(max(n_obs - rank_tf, 2), gn)
     if gn <= 4096 and (is_gram or zm_ref is not None):
         if is_gram:
             ntf_c = ntf_idx.cpu() if mat.device.type == "cpu" else ntf_idx
             g_nn = mat[ntf_c][:, ntf_c].to(device=device, dtype=torch.float64)
         else:
             zn_d_e = zm_ref[:, ntf_idx].double()
-            g_nn = 0.5 * ((zn_d_e.T @ zn_d_e) + (zn_d_e.T @ zn_d_e).T)
+            g_nn = _symmetric(zn_d_e.T @ zn_d_e)
             del zn_d_e, zm_ref
         r_mat = (g_nn - c_tn.T @ b_unrot) * (inv_rsd[:, None] * inv_rsd[None, :])
         r_mat = 0.5 * (r_mat + r_mat.T)
         del g_nn
-        ev_r, v_r = _fast_eigh(r_mat)
+        ev_r, v_r, med_ev = _leading_eigh(r_mat, 96, extent)
         del r_mat
         ev_r, v_r = ev_r.clamp_min(0.0).flip(0), v_r.flip(1)
     elif not is_gram and zm_ref is None and int(mat.shape[0]) < gn:
         m_d = int(mat.shape[0])
         tf_c = tf.cpu(); ntf_c = ntf_idx.cpu()
-        ztf_f = mat[:, tf_c].to(device=device, dtype=torch.float32) * active[tf].to(torch.float32)[None, :]
+        ztf_f = mat[:, tf_c].to(device=device, dtype=work_dtype(torch)) * active[tf].to(work_dtype(torch))[None, :]
         kd = torch.zeros((m_d, m_d), dtype=torch.float64, device=device)
-        b_f = b_unrot.float(); ir_f = inv_rsd.float()
+        b_f = b_unrot.to(work_dtype(torch)); ir_f = inv_rsd.to(work_dtype(torch))
         for j0 in range(0, gn, 4096):
             j1 = min(gn, j0 + 4096)
-            zn_b = mat[:, ntf_c[j0:j1]].to(device=device, dtype=torch.float32)
+            zn_b = mat[:, ntf_c[j0:j1]].to(device=device, dtype=work_dtype(torch))
             zr_b = (zn_b - ztf_f @ b_f[:, j0:j1]) * ir_f[None, j0:j1]
             del zn_b
             kd.add_((zr_b @ zr_b.T).double())
             del zr_b
         kd = 0.5 * (kd + kd.T)
-        ev_d, u_d = _fast_eigh(kd)
+        ev_d, u_d, med_ev = _leading_eigh(kd, 96, extent)
         del kd
         ev_r = ev_d.clamp_min(0.0).flip(0)
         u_d = u_d.flip(1)
         pos_e = ev_r > 1e-10
         k_keep = min(int(pos_e.sum().item()), 96)
-        u_sel = u_d[:, pos_e][:, :k_keep].float()
+        u_sel = u_d[:, :k_keep].to(work_dtype(torch))
         del u_d
         v_r = torch.zeros((gn, k_keep), dtype=torch.float64, device=device)
         inv_ev_sq = ev_r[pos_e][:k_keep].clamp_min(1e-10).rsqrt()
         for j0 in range(0, gn, 4096):
             j1 = min(gn, j0 + 4096)
-            zn_b = mat[:, ntf_c[j0:j1]].to(device=device, dtype=torch.float32)
+            zn_b = mat[:, ntf_c[j0:j1]].to(device=device, dtype=work_dtype(torch))
             zr_b = (zn_b - ztf_f @ b_f[:, j0:j1]) * ir_f[None, j0:j1]
             del zn_b
             v_r[j0:j1] = (zr_b.T @ u_sel).double() * inv_ev_sq[None, :]
             del zr_b
         del ztf_f, u_sel
     elif not is_gram and zm_ref is not None and int(zm_ref.shape[0]) < gn:
-        zf_ntf = zm_ref[:, ntf_idx].float()
-        zf_tf = zm_ref[:, tf].float()
+        zf_ntf = zm_ref[:, ntf_idx].to(work_dtype(torch))
+        zf_tf = zm_ref[:, tf].to(work_dtype(torch))
         del zm_ref
-        z_res_f = (zf_ntf - zf_tf @ b_unrot.float()) * inv_rsd.float()[None, :]
+        z_res_f = (zf_ntf - zf_tf @ b_unrot.to(work_dtype(torch))) * inv_rsd.to(work_dtype(torch))[None, :]
         del zf_ntf, zf_tf
         kd = (z_res_f @ z_res_f.T).double()
         kd = 0.5 * (kd + kd.T)
-        ev_d, u_d = _fast_eigh(kd)
+        ev_d, u_d, med_ev = _leading_eigh(kd, 96, extent)
         del kd
         ev_r = ev_d.clamp_min(0.0).flip(0)
         u_d = u_d.flip(1)
         pos_e = ev_r > 1e-10
         k_keep = min(int(pos_e.sum().item()), 96)
-        v_r = (z_res_f.T @ u_d[:, pos_e][:, :k_keep].float()).double() / ev_r[pos_e][:k_keep].sqrt()[None, :]
+        v_r = (z_res_f.T @ u_d[:, :k_keep].to(work_dtype(torch))).double() / ev_r[pos_e][:k_keep].sqrt()[None, :]
         del z_res_f, u_d
     else:
         used_krylov = True
         if is_gram:
             ntf_c = ntf_idx.cpu() if mat.device.type == "cpu" else ntf_idx
-            g_nn_f = mat[ntf_c][:, ntf_c].to(device=device, dtype=torch.float32)
+            g_nn_f = mat[ntf_c][:, ntf_c].to(device=device, dtype=work_dtype(torch))
         elif zm_ref is not None:
-            z_ntf_f = zm_ref[:, ntf_idx].float()
+            z_ntf_f = zm_ref[:, ntf_idx].to(work_dtype(torch))
             g_nn_f = z_ntf_f.T @ z_ntf_f
             del z_ntf_f, zm_ref
         else:
             ntf_c = ntf_idx.cpu()
             m_k = int(mat.shape[0])
-            g_nn_f = torch.zeros((gn, gn), dtype=torch.float32, device=device)
+            g_nn_f = torch.zeros((gn, gn), dtype=work_dtype(torch), device=device)
             rb_k = max(512, min(4096, (32 * 1024 * 1024) // max(gn, 1)))
             for r0 in range(0, m_k, rb_k):
-                zb = mat[r0 : min(m_k, r0 + rb_k), ntf_c].to(device=device, dtype=torch.float32)
+                zb = mat[r0 : min(m_k, r0 + rb_k), ntf_c].to(device=device, dtype=work_dtype(torch))
                 g_nn_f.addmm_(zb.T, zb)
                 del zb
         c_tn_s = c_tn * inv_rsd[None, :]
@@ -1561,12 +1707,12 @@ def schur_cate_partial_from_rep(
         for _ in range(6):
             if q_sub.shape[1] == 0:
                 break
-            aq = (g_nn_f @ (q_sub * inv_rsd[:, None]).float()).double() * inv_rsd[:, None] - c_tn_s.T @ (b_un_s @ q_sub)
+            aq = (g_nn_f @ (q_sub * inv_rsd[:, None]).to(work_dtype(torch))).double() * inv_rsd[:, None] - c_tn_s.T @ (b_un_s @ q_sub)
             q_sub = _det_orthonormal_cols(aq, 96)
             del aq
         if q_sub.shape[1] > 0:
-            aq = (g_nn_f @ (q_sub * inv_rsd[:, None]).float()).double() * inv_rsd[:, None] - c_tn_s.T @ (b_un_s @ q_sub)
-            hs = 0.5 * ((q_sub.T @ aq) + (q_sub.T @ aq).T)
+            aq = (g_nn_f @ (q_sub * inv_rsd[:, None]).to(work_dtype(torch))).double() * inv_rsd[:, None] - c_tn_s.T @ (b_un_s @ q_sub)
+            hs = _symmetric(q_sub.T @ aq)
             ev_h_k, vh_k = torch.linalg.eigh(hs.cpu())
             ev_r = ev_h_k.to(device).clamp_min(0.0).flip(0)
             v_r = q_sub @ vh_k.flip(1).to(device)
@@ -1580,14 +1726,12 @@ def schur_cate_partial_from_rep(
     ms = min(n_eff_r, gn)
     bmp = float(ms) / float(max(n_eff_r, gn))
     om = 0.56 * (bmp ** 3) - 0.95 * (bmp ** 2) + 1.82 * bmp + 1.43
-    if not used_krylov:
-        ev_top = ev_r[:ms] if ev_r.numel() >= ms else torch.cat([ev_r, torch.zeros(ms - ev_r.numel(), device=device, dtype=torch.float64)])
-        med_ev = float(_det_median(ev_top).item())
-    elif ev_r.numel() >= ms:
-        med_ev = float(_det_median(ev_r[:ms]).item())
-    else:
-        n_rem = max(ms - int(ev_r.numel()), 1)
-        med_ev = (max(float(gn) - float(ev_r.sum().item()), 0.0) / float(n_rem)) / (1.0 + bmp / 3.0)
+    if used_krylov:
+        if ev_r.numel() >= ms:
+            med_ev = float(_det_median(ev_r[:ms]).item())
+        else:
+            n_rem = max(ms - int(ev_r.numel()), 1)
+            med_ev = (max(float(gn) - float(ev_r.sum().item()), 0.0) / float(n_rem)) / (1.0 + bmp / 3.0)
     tau2_r = (om * om) * max(med_ev, 1e-8)
     k_c = min(int((ev_r[:min(ms, ev_r.numel())] > tau2_r).sum().item()), int(v_r.shape[1]), 96, max(0, ms - 2))
 
@@ -1627,11 +1771,11 @@ def schur_cate_partial_from_rep(
             if is_gram:
                 ntf_c = ntf_idx.cpu() if mat.device.type == "cpu" else ntf_idx
                 cnn_lu = torch.zeros((gn, k_c), dtype=torch.float64, device=device)
-                lu_f = lam_u.float() if gn > 2000 else None
+                lu_f = lam_u.to(work_dtype(torch)) if gn > 2000 else None
                 for i0 in range(0, gn, 4096):
                     i1 = min(gn, i0 + 4096)
                     if gn > 2000:
-                        blk_nn = mat[ntf_c[i0:i1]][:, ntf_c].to(device=device, dtype=torch.float32)
+                        blk_nn = mat[ntf_c[i0:i1]][:, ntf_c].to(device=device, dtype=work_dtype(torch))
                         cnn_lu[i0:i1] = (blk_nn @ lu_f).double()
                     else:
                         blk_nn = mat[ntf_c[i0:i1]][:, ntf_c].to(device=device, dtype=torch.float64)
@@ -1644,22 +1788,22 @@ def schur_cate_partial_from_rep(
                     q_cells = torch.zeros((int(z_src.shape[0]), k_c), dtype=torch.float64, device=device)
                     for j0 in range(0, gn, 4096):
                         j1 = min(gn, j0 + 4096)
-                        zb = z_src[:, ntf_c[j0:j1]].to(device=device, dtype=torch.float32)
-                        q_cells.add_((zb @ lam_u[j0:j1].float()).double())
+                        zb = z_src[:, ntf_c[j0:j1]].to(device=device, dtype=work_dtype(torch))
+                        q_cells.add_((zb @ lam_u[j0:j1].to(work_dtype(torch))).double())
                         del zb
                     cnn_lu = torch.zeros((gn, k_c), dtype=torch.float64, device=device)
-                    qc_f = q_cells.float()
+                    qc_f = q_cells.to(work_dtype(torch))
                     for j0 in range(0, gn, 4096):
                         j1 = min(gn, j0 + 4096)
-                        zb = z_src[:, ntf_c[j0:j1]].to(device=device, dtype=torch.float32)
+                        zb = z_src[:, ntf_c[j0:j1]].to(device=device, dtype=work_dtype(torch))
                         cnn_lu[j0:j1] = (zb.T @ qc_f).double()
                         del zb
                     del q_cells, qc_f
                 else:
                     zn_d = z_src.to(device)[:, ntf_idx]
                     if zn_d.numel() > 15_000_000:
-                        zf_n = zn_d.float(); del zn_d
-                        qc = zf_n @ lam_u.float()
+                        zf_n = zn_d.to(work_dtype(torch)); del zn_d
+                        qc = zf_n @ lam_u.to(work_dtype(torch))
                         cnn_lu = (zf_n.T @ qc).double()
                         del zf_n, qc
                     else:
@@ -1755,6 +1899,9 @@ def schur_cate_partial_from_rep(
     lam_p = float(t) / float(max(n_obs + t, 1))
     ev_u, vu = _fast_eigh(r_tt_u)
     inv_ru = (vu * (1.0 / ((1.0 - lam_p) * ev_u.clamp_min(0.0) + lam_p))[None, :]) @ vu.T
+    if is_native_cuda(device):
+        p_cate, _ = torch.precision_partial(inv_ru, r_tg_u, tf, 1. - lam_p)
+        return p_cate, k_c
     b_p = inv_ru @ ((1.0 - lam_p) * r_tg_u)
     d_inv_ru = torch.diagonal(inv_ru).clamp_min(1e-12)
     res_g = (1.0 - ((1.0 - lam_p) * r_tg_u * b_p).sum(dim=0)).clamp_min(1e-6)
@@ -1767,6 +1914,7 @@ def schur_cate_partial_from_rep(
 
 def _col_hub_safe_valid(m: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     """Wiener-regularized column specificity |M| / (cm + cm_bar) (zero regulator row-mean crushing, zero 0/0 blowup)."""
+    torch = ops_for(m)
     a = torch.where(valid, m.abs().double(), 0.0)
     cc = valid.sum(dim=0, keepdim=True).clamp_min(1).to(torch.float64)
     cm = a.sum(dim=0, keepdim=True) / cc
@@ -1776,16 +1924,17 @@ def _col_hub_safe_valid(m: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     return torch.where(valid, a / denom, 0.0)
 
 
-def _norm_col_safe_f32(m: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    return _rms_inplace_f32(_col_hub_safe_valid(m, valid).float(), valid)
+def _norm_col_safe_compact(m: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    return _rms_compact(_col_hub_safe_valid(m, valid).to(work_dtype(ops_for(m))), valid)
 
 
 def _norm_rcw_inplace_f32(m: torch.Tensor, valid: torch.Tensor, pure_mult: bool = True) -> torch.Tensor:
-    """Low-VRAM float32 RMS-normalized hub specificity for large (T, G) > 8M."""
-    out = m.abs().float()
+    """In-place hub normalization, using the device work precision."""
+    torch = ops_for(m)
+    out = m.abs().to(work_dtype(torch))
     out.masked_fill_(~valid, 0.0)
-    rc = valid.sum(dim=1, keepdim=True).clamp_min(1).float()
-    cc = valid.sum(dim=0, keepdim=True).clamp_min(1).float()
+    rc = valid.sum(dim=1, keepdim=True).clamp_min(1).to(work_dtype(torch))
+    cc = valid.sum(dim=0, keepdim=True).clamp_min(1).to(work_dtype(torch))
     rm = (out.sum(dim=1, keepdim=True) / rc).clamp_min(1e-12)
     cm = (out.sum(dim=0, keepdim=True) / cc).clamp_min(1e-12)
     if pure_mult:
@@ -1795,12 +1944,16 @@ def _norm_rcw_inplace_f32(m: torch.Tensor, valid: torch.Tensor, pure_mult: bool 
         out.mul_(sd_r)
     else:
         out.div_((rm + cm).clamp_min(1e-12)).masked_fill_(~valid, 0.0)
+    if is_native(out.device):
+        return torch.normalize_rms(out, valid, inplace=True)
     rms = float(out[valid].double().square().mean().clamp_min(1e-24).sqrt().item())
     out.div_(rms)
     return out
 
 
-def _rms_inplace_f32(t_f32: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+def _rms_compact(t_f32: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    if is_native(t_f32.device):
+        return ops_for(t_f32).normalize_rms(t_f32, valid, inplace=True)
     t_f32.masked_fill_(~valid, 0.0)
     rms = float(t_f32[valid].double().square().mean().clamp_min(1e-24).sqrt().item()) if bool(valid.any()) else 1.0
     if rms > 0.0:
@@ -1810,26 +1963,37 @@ def _rms_inplace_f32(t_f32: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
 
 def _build_vdw_rep(profile_cpu: torch.Tensor, sc_act: torch.Tensor, device: torch.device):
     """Zero-parameter Van der Waerden tie-averaged normal-score representation (linearizes monotone Hill curves)."""
+    torch = ops_for(device)
     n_p = int(profile_cpu.shape[0])
     g = int(profile_cpu.shape[1])
     n_cap = min(n_p, 4096)
     prof = (profile_cpu[torch.linspace(0, n_p - 1, n_cap, dtype=torch.long)] if n_p > n_cap else profile_cpu).to(device=device, dtype=torch.float64)
     m = int(prof.shape[0])
-    ord_asc = torch.argsort(prof, dim=0, stable=True)
-    ord_neg = torch.argsort(-prof, dim=0, stable=True)
-    ar = torch.arange(m, dtype=torch.long, device=device)[:, None].expand(m, g)
-    rank_lo = torch.empty_like(ord_asc); rank_lo.scatter_(0, ord_asc, ar)
-    rank_hi = torch.empty_like(ord_asc); rank_hi.scatter_(0, ord_neg, (m - 1) - ar)
-    mid_rank = 0.5 * (rank_lo.to(torch.float64) + rank_hi.to(torch.float64)) + 1.0
-    del prof, ord_asc, ord_neg, ar, rank_lo, rank_hi
-    u_prob = (mid_rank / float(m + 1)).clamp(1e-6, 1.0 - 1e-6)
-    z_vdw = math.sqrt(2.0) * torch.erfinv(2.0 * u_prob - 1.0)
-    del mid_rank, u_prob
+    # Ranks are columnwise. Bound host scratch to one tile of genes, including
+    # every row (and all tied values) of each gene in the two stable orders.
+    width = torch.tile_rows(m) if device is CPU else g
+    if is_native(device):
+        z_vdw = torch.normal_scores(prof)
+    else:
+        z_vdw = torch.empty_like(prof)
+        for j0 in range(0, g, width):
+            tile = prof[:, j0:j0 + width]
+            ord_asc = torch.argsort(tile, dim=0, stable=True)
+            ord_neg = torch.argsort(-tile, dim=0, stable=True)
+            ar = torch.arange(m, dtype=torch.long, device=device)[:, None].expand(m, tile.shape[1])
+            rank_lo = torch.empty_like(ord_asc); rank_lo.scatter_(0, ord_asc, ar)
+            rank_hi = torch.empty_like(ord_asc); rank_hi.scatter_(0, ord_neg, (m - 1) - ar)
+            mid_rank = 0.5 * (rank_lo.to(torch.float64) + rank_hi.to(torch.float64)) + 1.0
+            del ord_asc, ord_neg, ar, rank_lo, rank_hi
+            u_prob = (mid_rank / float(m + 1)).clamp(1e-6, 1.0 - 1e-6)
+            z_vdw[:, j0:j0 + width] = math.sqrt(2.0) * torch.erfinv(2.0 * u_prob - 1.0)
+            del mid_rank, u_prob
+    del prof
     z_vdw -= z_vdw.mean(dim=0, keepdim=True)
     nrm = torch.linalg.vector_norm(z_vdw, dim=0, keepdim=True)
     ac = (nrm[0] > 1e-10) & (sc_act > 0)
-    z_vdw = torch.where(ac[None, :], z_vdw / nrm.clamp_min(1e-10), 0.0)
-    rv = ("dual_factor", z_vdw) if g > m else ("primal_gram", 0.5 * ((z_vdw.T @ z_vdw) + (z_vdw.T @ z_vdw).T))
+    z_vdw.div_(nrm.clamp_min(1e-10)).mul_(ac[None, :])
+    rv = ("dual_factor", z_vdw) if g > m else ("primal_gram", _symmetric(z_vdw.T @ z_vdw))
     return rv, ac, m
 
 
@@ -1840,92 +2004,97 @@ def _unclosed_boxcox_and_knockout(
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sign-covariant unclosed profile-likelihood Box-Cox, median-shifted log, crowding, and whitened knockout depletion."""
+    torch = ops_for(device)
     n_in, g = profile_cpu.shape
     t = int(tf.numel())
     big_tg = (t * g) > 4_000_000
-    out_dt = torch.float32 if big_tg else torch.float64
+    out_dt = work_dtype(torch) if big_tg else torch.float64
 
     n_cap = 1024
     prof = (profile_cpu[torch.linspace(0, n_in - 1, n_cap, dtype=torch.long)] if n_in > n_cap else profile_cpu).to(device)
     n = int(prof.shape[0])
 
-    p_mag = prof.abs()
-    s_col = prof.sum(dim=0, keepdim=True)
-    p_mag = prof.abs()
-    p_top = p_mag.amax(dim=0, keepdim=True).clamp_min(1e-30)
+    # Profile likelihood is separable by gene until the global median of
+    # the fitted exponents. Reuse the log magnitudes for the final scores;
+    # only the small likelihood grid must survive that median reduction.
+    width = min(1024, torch.tile_rows(n)) if device is CPU else 1024
     n_f = float(max(n, 1))
-    u_col = prof.sum(dim=0, keepdim=True).abs() / p_mag.sum(dim=0, keepdim=True).clamp_min(1e-12 * p_top * n_f)
-    u_w = u_col.pow(4)
-    pol = torch.where(prof.sum(dim=0, keepdim=True) < 0.0, -1.0, 1.0)
-    sgn_prof = prof.sign()
-    q50 = _det_median(p_mag, dim=0, keepdim=True)
-    q_sc = torch.maximum(q50, 1e-8 * p_top)
-    xs_uni = (p_mag / q_sc).clamp_min(0.0)
-    act = prof.std(dim=0, unbiased=False) > (1e-10 * p_top.squeeze(0))
+    u_w = torch.empty((1, g), dtype=prof.dtype, device=device)
+    pol = torch.empty((1, g), dtype=prof.dtype, device=device)
+    q_sc = torch.empty((1, g), dtype=prof.dtype, device=device)
+    lx0_all = torch.empty((1, g), dtype=prof.dtype, device=device)
+    act = torch.empty(g, dtype=torch.bool, device=device)
+    z_bc = torch.zeros((n, g), dtype=torch.float64, device=device)
+
+    def _profile(sl):
+        x = prof[:, sl]
+        mag = x.abs()
+        total = x.sum(dim=0, keepdim=True)
+        top = mag.amax(dim=0, keepdim=True).clamp_min(1e-30)
+        coherence = total.abs() / mag.sum(dim=0, keepdim=True).clamp_min(1e-12 * top * n_f)
+        u_w[:, sl] = coherence.pow(4)
+        pol[:, sl] = torch.where(total < 0.0, -1.0, 1.0)
+        q_sc[:, sl] = torch.maximum(_det_median(mag, dim=0, keepdim=True), 1e-8 * top)
+        act[sl] = x.std(dim=0, unbiased=False) > (1e-10 * top.squeeze(0))
+        delta = 1e-3 * u_w[:, sl] + (1.0 - u_w[:, sl])
+        z_bc[:, sl] = (((mag / q_sc[:, sl]).clamp_min(0.0) + delta) / (1.0 + delta)).log()
+        lx0_all[:, sl] = (delta / (1.0 + delta)).log()
+
+    for j0 in range(0, g, width):
+        _profile(slice(j0, j0 + width))
     n_act = int(act.sum().item())
     if n_act < 3 or n < 8:
         z0 = torch.zeros((t, g), dtype=out_dt, device=device)
         return z0, z0, z0, z0
 
-    # Zero-anchored median-centered smooth Box-Cox: u_tilde(1) == 1 & f_lam(0) == 0 (C^1 across x=0, exact -X & 1-col*1e12 symmetry!)
-    delta_u = 1e-3 * u_w + (1.0 - u_w)
-    lx_all = ((xs_uni + delta_u) / (1.0 + delta_u)).log()
-    lx0_all = (delta_u / (1.0 + delta_u)).log()
     l_grid = torch.linspace(-0.5, 1.5, 61, dtype=torch.float64, device=device)
-    z_bc = torch.zeros((n, g), dtype=torch.float64, device=device)
-    raw_lams = []
+    ll_grid = torch.zeros((l_grid.numel(), g), dtype=torch.float64, device=device)
 
-    for j0 in range(0, g, 1024):
-        sl = slice(j0, min(j0 + 1024, g))
+    def _fit_exponents(sl):
         asl = act[sl]
-        if not bool(asl.any()):
-            continue
-        lx = lx_all[:, sl][:, asl]
+        lx = z_bc[:, sl][:, asl]
         lx0 = lx0_all[:, sl][:, asl]
-        sgn_sl = sgn_prof[:, sl][:, asl]
+        sgn_sl = prof[:, sl][:, asl].sign()
         mlx = lx.mean(dim=0)
-        ll_mat = torch.empty((61, lx.shape[1]), dtype=torch.float64, device=device)
+        ll = torch.empty((l_grid.numel(), lx.shape[1]), dtype=torch.float64, device=device)
         for li, lv in enumerate(l_grid):
             lf = float(lv.item())
-            yg_raw = (lx - lx0) if abs(lf) < 1e-6 else (torch.exp((lf * lx).clamp(-65.0, 65.0)) - torch.exp((lf * lx0).clamp(-65.0, 65.0))) / lf
-            yg = sgn_sl * yg_raw
-            yc_0 = yg - yg.mean(dim=0, keepdim=True)
-            vy = yc_0.square().mean(dim=0).clamp_min(1e-24)
-            ll_mat[li] = -0.5 * n_f * vy.log() + n_f * (lf - 1.0) * mlx
-        w_l0 = torch.softmax(ll_mat - ll_mat.amax(dim=0, keepdim=True), dim=0)
-        raw_lams.append((w_l0 * l_grid[:, None]).sum(dim=0))
-        del ll_mat, w_l0
-    lam_med = float(_det_median(torch.cat(raw_lams)).item()) if raw_lams else 0.0
+            y = (lx - lx0) if abs(lf) < 1e-6 else (torch.exp((lf * lx).clamp(-65.0, 65.0)) - torch.exp((lf * lx0).clamp(-65.0, 65.0))) / lf
+            y.mul_(sgn_sl)
+            y.sub_(y.mean(dim=0, keepdim=True))
+            vy = y.square().mean(dim=0).clamp_min(1e-24)
+            ll[li] = -0.5 * n_f * vy.log() + n_f * (lf - 1.0) * mlx
+        ll_grid[:, sl][:, asl] = ll
+        post = torch.softmax(ll - ll.amax(dim=0, keepdim=True), dim=0)
+        return (post * l_grid[:, None]).sum(dim=0)
 
-    for j0 in range(0, g, 1024):
-        sl = slice(j0, min(j0 + 1024, g))
-        asl = act[sl]
-        if not bool(asl.any()):
-            continue
-        lx = lx_all[:, sl]
+    if is_native(device):
+        ll_grid = torch.profile_likelihood(z_bc, lx0_all, prof, act, l_grid)
+        ll = ll_grid[:, act]
+        post = torch.softmax(ll - ll.amax(dim=0, keepdim=True), dim=0)
+        lam_med = float(_det_median((post * l_grid[:, None]).sum(dim=0)).item())
+        del ll, post
+    else:
+        panels = [slice(j, j + width) for j in range(0, g, width) if bool(act[j:j + width].any())]
+        lam_med = float(_det_median(torch.cat([_fit_exponents(sl) for sl in panels])).item())
+
+    def _apply_exponents(sl):
+        lx = z_bc[:, sl]
         lx0 = lx0_all[:, sl]
-        sgn_sl = sgn_prof[:, sl]
-        mlx = lx.mean(dim=0)
-        ll_mat = torch.empty((61, lx.shape[1]), dtype=torch.float64, device=device)
-        for li, lv in enumerate(l_grid):
-            lf = float(lv.item())
-            yg_raw = (lx - lx0) if abs(lf) < 1e-6 else (torch.exp((lf * lx).clamp(-65.0, 65.0)) - torch.exp((lf * lx0).clamp(-65.0, 65.0))) / lf
-            yg = sgn_sl * yg_raw
-            yc_0 = yg - yg.mean(dim=0, keepdim=True)
-            vy = yc_0.square().mean(dim=0).clamp_min(1e-24)
-            pen = -2.0 * ((lf - lam_med) ** 2)
-            ll_mat[li] = -0.5 * n_f * vy.log() + n_f * (lf - 1.0) * mlx + pen
-        w_post = torch.softmax(ll_mat - ll_mat.amax(dim=0, keepdim=True), dim=0)
-        lam_star = (w_post * l_grid[:, None]).sum(dim=0)
-        del ll_mat, w_post
-        ld = torch.where(lam_star.abs() < 1e-7, 1.0, lam_star)[None, :]
-        y_pow = (torch.exp((lam_star[None, :] * lx).clamp(-65.0, 65.0)) - torch.exp((lam_star[None, :] * lx0).clamp(-65.0, 65.0))) / ld
-        y_star = sgn_sl * torch.where(lam_star.abs()[None, :] < 1e-7, lx - lx0, y_pow)
-        y_c = y_star - y_star.mean(dim=0, keepdim=True)
-        sd_y = y_c.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-12)
-        z_bc[:, sl] = torch.where(asl[None, :], y_c / (sd_y * math.sqrt(n_f)), 0.0)
-        del y_star, y_c, sd_y, lam_star
-    del lx_all, lx0_all, delta_u
+        ll = ll_grid[:, sl] - 2.0 * (l_grid[:, None] - lam_med).square()
+        post = torch.softmax(ll - ll.amax(dim=0, keepdim=True), dim=0)
+        lam = (post * l_grid[:, None]).sum(dim=0)
+        ld = torch.where(lam.abs() < 1e-7, 1.0, lam)[None, :]
+        y_pow = (torch.exp((lam[None, :] * lx).clamp(-65.0, 65.0)) - torch.exp((lam[None, :] * lx0).clamp(-65.0, 65.0))) / ld
+        y = prof[:, sl].sign() * torch.where(lam.abs()[None, :] < 1e-7, lx - lx0, y_pow)
+        y.sub_(y.mean(dim=0, keepdim=True))
+        sd_y = y.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-12)
+        z_bc[:, sl] = torch.where(act[None, sl], y / (sd_y * math.sqrt(n_f)), 0.0)
+
+    for j0 in range(0, g, width):
+        _apply_exponents(slice(j0, j0 + width))
+    del lx0_all, ll_grid
+
     def _view(zv: torch.Tensor):
         rv = ("dual_factor", zv)
         ac = zv.square().sum(dim=0) > 0
@@ -1951,7 +2120,7 @@ def _unclosed_boxcox_and_knockout(
 
     v_bc, pm_bc, pa_bc, ev_u, vec_u, isp_u, lw_u, pw_u = _view(z_bc)
     del ev_u, vec_u
-    ev_l, u_l = _fast_eigh(0.5 * ((z_bc @ z_bc.T) + (z_bc @ z_bc.T).T))
+    ev_l, u_l = _fast_eigh(_symmetric(z_bc @ z_bc.T))
     w_eig = ((1.0 - lw_u) * ev_l.clamp_min(0.0) + lw_u).pow(-pw_u)
     z_wh = (u_l * w_eig[None, :]) @ (u_l.T @ z_bc)
     del ev_l, u_l
@@ -1988,14 +2157,19 @@ def _unclosed_boxcox_and_knockout(
     base_half = 0.5 * v_bc + 0.5 * v_cr
     del v_bc, v_cr
 
-    pmed = q_sc
-    y_hl_mag = torch.log(p_mag + 0.25 * pmed)
-    y_hl = u_w * (pol * y_hl_mag) + (1.0 - u_w) * (sgn_prof * torch.log1p(p_mag / pmed))
-    del p_mag, pmed, y_hl_mag, prof
-    y_hl = y_hl - y_hl.mean(dim=0, keepdim=True)
-    nh = torch.linalg.vector_norm(y_hl, dim=0, keepdim=True)
-    z_hl = torch.where((nh > 1e-12) & act[None, :], y_hl / nh.clamp_min(1e-12), 0.0)
-    del y_hl, nh
+    def _log_panel(sl):
+        x = prof[:, sl]
+        mag, med, coh = x.abs(), q_sc[:, sl], u_w[:, sl]
+        y = coh * (pol[:, sl] * torch.log(mag + 0.25 * med)) + (1.0 - coh) * (x.sign() * torch.log1p(mag / med))
+        y.sub_(y.mean(dim=0, keepdim=True))
+        nh = torch.linalg.vector_norm(y, dim=0, keepdim=True)
+        return torch.where((nh > 1e-12) & act[None, sl], y / nh.clamp_min(1e-12), 0.0)
+
+    z_hl = torch.empty_like(prof)
+    for j0 in range(0, g, width):
+        sl = slice(j0, j0 + width)
+        z_hl[:, sl] = _log_panel(sl)
+    del prof
     v_hl, _, _, ev_h, vec_h, isp_h, lmw_h, pw_h = _view(z_hl)
     rw_hl = _whiten_cross_corr(("dual_factor", z_hl), z_hl.square().sum(dim=0) > 0, ev_h, vec_h, isp_h, tf, lam=lmw_h, power=pw_h, device=device)
     del z_hl, ev_h, vec_h
@@ -2005,7 +2179,7 @@ def _unclosed_boxcox_and_knockout(
     bc_base = (0.5 * base_half + 0.5 * v_hl).to(out_dt)
     del base_half, v_hl
     if big_tg:
-        return _rms_inplace_f32(bc_base, valid), _rms_inplace_f32(dual_wide.float(), valid), ko_dep.float(), _rms_inplace_f32(wang_bc.float(), valid)
+        return _rms_compact(bc_base, valid), _rms_compact(dual_wide.to(work_dtype(torch)), valid), ko_dep.to(work_dtype(torch)), _rms_compact(wang_bc.to(work_dtype(torch)), valid)
     return _rms_norm_valid(bc_base, valid), _rms_norm_valid(dual_wide, valid), ko_dep, _rms_norm_valid(wang_bc, valid)
 
 
@@ -2016,58 +2190,95 @@ def _compute_profile_causal_asymmetry(
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Scale-invariant causal directionality operators on profile_sub: knockout depletion, FWL innovation negentropy, and EIV ratio."""
+    torch = ops_for(device)
     t = int(tf.numel())
     g_all = int(profile_sub.shape[1])
     if t < 2 or int(profile_sub.shape[0]) < 8:
         ones = torch.ones((t, t), dtype=torch.float64, device=device)
         return ones, ones, ones
+    # A profile may contain thousands of regulators. Keep only the two
+    # centered factors used by each product; all other transforms stream
+    # complete columns. The row mass always uses all genes, not only TFs.
+    m = int(profile_sub.shape[0])
+    width = min(t, torch.tile_rows(m)) if device is CPU else t
+    rows = torch.tile_rows(g_all) if device is CPU else m
     prof_g = profile_sub.to(device=device, dtype=torch.float64)
-    rt_p = prof_g / prof_g.abs().sum(dim=1, keepdim=True).clamp_min(1e-12)
-    x_lg_tf = (rt_p.sign() * torch.log1p(float(max(g_all, 1)) * rt_p.abs()))[:, tf]
-    s_t = x_lg_tf.sum(dim=0, keepdim=True)
-    u_t = (s_t.abs() / x_lg_tf.abs().sum(dim=0, keepdim=True).clamp_min(1e-12)).pow(4)
-    pol_t = torch.where(s_t < 0.0, -1.0, 1.0)
-    u_r = x_lg_tf - x_lg_tf.mean(dim=0, keepdim=True)
-    sd_r = u_r.std(dim=0, unbiased=False, keepdim=True)
-    u_r = torch.where(sd_r > 1e-12, u_r / sd_r.clamp_min(1e-12), 0.0)
-    z_dep = u_t * torch.clamp(-(u_r * pol_t), min=0.0).pow(3) + (1.0 - u_t) * u_r.abs().pow(3)
-    w_dep = (z_dep / z_dep.sum(dim=1, keepdim=True).clamp_min(1e-12) - 1.0 / float(max(t, 1))).clamp_min(0.0)
-    p_dep = w_dep * u_r
-    p_dep = p_dep / torch.linalg.vector_norm(p_dep, dim=0, keepdim=True).clamp_min(1e-10)
-    ko_tt = (p_dep.T @ (u_r / torch.linalg.vector_norm(u_r, dim=0, keepdim=True).clamp_min(1e-10))).abs()
-    mx_ko = torch.maximum(ko_tt, ko_tt.T)
-    dir_ko = torch.where(mx_ko > 1e-12, ko_tt / mx_ko.clamp_min(1e-12), 1.0)
+    depth = torch.empty((m, 1), dtype=torch.float64, device=device)
+    for i0 in range(0, m, rows):
+        ii = slice(i0, i0 + rows)
+        depth[ii] = prof_g[ii].abs().sum(dim=1, keepdim=True).clamp_min(1e-12)
 
+    def _standard(x):
+        x = x - x.mean(dim=0, keepdim=True)
+        sd = x.std(dim=0, unbiased=False, keepdim=True)
+        return torch.where(sd > 1e-12, x / sd.clamp_min(1e-12), 0.0)
+
+    def _depletion(sl):
+        rt = prof_g[:, tf[sl]] / depth
+        x = rt.sign() * torch.log1p(float(max(g_all, 1)) * rt.abs())
+        s = x.sum(dim=0, keepdim=True)
+        u = (s.abs() / x.abs().sum(dim=0, keepdim=True).clamp_min(1e-12)).pow(4)
+        pol = torch.where(s < 0.0, -1.0, 1.0)
+        z = _standard(x)
+        return z, u * torch.clamp(-(z * pol), min=0.0).pow(3) + (1.0 - u) * z.abs().pow(3)
+
+    def _knockout_direction():
+        u = torch.empty((m, t), dtype=torch.float64, device=device)
+        p = torch.empty_like(u)
+        for j in range(0, t, width):
+            sl = slice(j, j + width)
+            u[:, sl], p[:, sl] = _depletion(sl)
+        total = p.sum(dim=1, keepdim=True).clamp_min(1e-12)
+        for j in range(0, t, width):
+            sl = slice(j, j + width)
+            y = (p[:, sl] / total - 1.0 / float(t)).clamp_min(0.0) * u[:, sl]
+            p[:, sl] = y / torch.linalg.vector_norm(y, dim=0, keepdim=True).clamp_min(1e-10)
+            u[:, sl].div_(torch.linalg.vector_norm(u[:, sl], dim=0, keepdim=True).clamp_min(1e-10))
+        ko = (p.T @ u).abs()
+        del p, u
+        mx = torch.maximum(ko, ko.T)
+        return torch.where(mx > 1e-12, ko / mx.clamp_min(1e-12), 1.0)
+
+    def _innovation_direction():
+        u = torch.empty((m, t), dtype=torch.float64, device=device)
+        for j in range(0, t, width):
+            sl = slice(j, j + width)
+            u[:, sl] = _standard(prof_g[:, tf[sl]])
+        # FWL residuals are independent by output once the shared
+        # precision has been factored. Retain only their negentropy.
+        lam = max(0.05, float(t) / float(m + t))
+        eye = torch.eye(t, dtype=torch.float64, device=device)
+        gram = (1.0 - lam) * ((u.T @ u) / float(m)) + lam * eye
+        sym = _symmetric(gram) + 1e-8 * eye
+        del gram, eye
+        if is_native_cuda(device):
+            inv_fact = torch.positive_factor(sym)
+            th = inv_fact.T @ inv_fact
+            del inv_fact
+        else:
+            th = torch.linalg.inv(sym.cpu()).to(device) if (device.type == "cuda" and t > 256) else torch.linalg.inv(sym)
+        del sym
+        diag = torch.diagonal(th).clamp_min(1e-12)
+        neg = torch.empty(t, dtype=torch.float64, device=device)
+        for j in range(0, t, width):
+            sl = slice(j, j + width)
+            eps = _standard((u @ th[:, sl]) / diag[None, sl])
+            lc = (torch.nn.functional.softplus(2.0 * eps) - eps - math.log(2.0)).mean(dim=0)
+            g2 = (eps * torch.exp(-0.5 * eps * eps)).mean(dim=0)
+            neg[sl] = (lc - 0.3745672075).square() / 0.189767 + g2.square() / (3.0 ** -1.5)
+        del u, th
+        dj = neg[:, None] - neg[None, :]
+        dj.fill_diagonal_(0.0)
+        s = torch.sigmoid(dj / dj.abs().mean().clamp_min(1e-6))
+        return s / torch.maximum(s, s.T).clamp_min(1e-12)
+
+    dir_ko = _knockout_direction()
+    dir_dl = _innovation_direction()
     inv_e = torch.minimum(
         torch.ones((t, t), dtype=torch.float64, device=device),
         e_tf[None, :].clamp_min(1e-6) / e_tf[:, None].clamp_min(1e-6),
     )
-
-    # FWL multivariate innovation negentropy asymmetry (DirectLiNGAM innovation non-Gaussianity)
-    x_rw = prof_g[:, tf]
-    u_rw = x_rw - x_rw.mean(dim=0, keepdim=True)
-    sd_rw = u_rw.std(dim=0, unbiased=False, keepdim=True)
-    u_rw = torch.where(sd_rw > 1e-12, u_rw / sd_rw.clamp_min(1e-12), 0.0)
-    m_p = float(max(u_rw.shape[0], 1))
-    lam_f = max(0.05, float(t) / float(max(m_p + t, 1)))
-    eye_t = torch.eye(t, dtype=torch.float64, device=device)
-    gram_f = (1.0 - lam_f) * ((u_rw.T @ u_rw) / m_p) + lam_f * eye_t
-    g_f_sym = 0.5 * (gram_f + gram_f.T) + 1e-8 * eye_t
-    th_f = torch.linalg.inv(g_f_sym.cpu()).to(device) if (device.type == "cuda" and t > 256) else torch.linalg.inv(g_f_sym)
-    eps_rw = (u_rw @ th_f) / torch.diagonal(th_f).clamp_min(1e-12)[None, :]
-    eps_rw = eps_rw - eps_rw.mean(dim=0, keepdim=True)
-    sd_e = eps_rw.std(dim=0, unbiased=False, keepdim=True)
-    eps_rw = torch.where(sd_e > 1e-12, eps_rw / sd_e.clamp_min(1e-12), 0.0)
-    lc_f = (torch.nn.functional.softplus(2.0 * eps_rw) - eps_rw - math.log(2.0)).mean(dim=0)
-    g2_f = (eps_rw * torch.exp(-0.5 * eps_rw * eps_rw)).mean(dim=0)
-    j_f = (lc_f - 0.3745672075).square() / 0.189767 + g2_f.square() / (3.0 ** -1.5)
-    dj_f = j_f[:, None] - j_f[None, :]
-    dj_f.fill_diagonal_(0.0)
-    s_jf = torch.sigmoid(dj_f / dj_f.abs().mean().clamp_min(1e-6))
-    dir_dl = s_jf / torch.maximum(s_jf, s_jf.T).clamp_min(1e-12)
     return dir_ko, dir_dl, inv_e
-
-
 
 
 def infer_unified_grn(
@@ -2082,6 +2293,7 @@ def infer_unified_grn(
     prior_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, dict]:
     """Unified Marchenko-Pastur EIV Spherical-Bayes, Wiener column specificity, and scale-invariant causal directionality solver."""
+    torch = ops_for(scale)
     dev = scale.device
     g = int(scale.numel())
     t = int(tf.numel())
@@ -2102,7 +2314,7 @@ def infer_unified_grn(
         return z_np, z_np, {"K_conf": 0, "f_mp": 1.0, "f_raw": 1.0, "f_bio": 1.0, "f_eff": 1.0, "nu_h": 2.0, "nu_mp": 2.0}
 
     big_tg = (t * g) > 4_000_000
-    norm_fn = _rms_inplace_f32 if big_tg else _rms_norm_valid
+    norm_fn = _rms_compact if big_tg else _rms_norm_valid
 
     e_tf_bar = float(e[tf].mean().clamp(0.0, 1.0).item())
     w_cont = e_tf_bar * e_tf_bar
@@ -2135,17 +2347,27 @@ def infer_unified_grn(
 
     pm_arg = valid if prior_mask is not None else None
     valid_np = valid.cpu().numpy() if prior_mask is not None else None
-    p_oas, d05_tf = _oas_tf_partial_and_diag(rep_sq, active, tf, n_obs, dev, prior_mask_t=pm_arg)
+    sq_mom = _extract_rtt_rtg(rep_sq, active, tf, dev) if is_native(dev) else None
+    p_oas, d05_tf = _oas_tf_partial_and_diag(rep_sq, active, tf, n_obs, dev, prior_mask_t=pm_arg, moments=sq_mom)
     beta_np = torch.where(valid, p_oas, 0.0).cpu().numpy()
 
     m80_s, d05_all = _woodbury_precision(rep_sq, active, ev_s, vec_s, isp_s, tf, lam=lp_s, device=dev)
-    p50_s, _ = _tf_subspace_partial(rep_sq, active, tf, lam=0.50, device=dev, prior_mask_t=pm_arg)
+    if sq_mom is not None:
+        p50_s, _ = _solve_subspace_partial_from_rtt(sq_mom[0], sq_mom[1], tf, .50, prior_mask_t=pm_arg)
+        del sq_mom
+    else:
+        p50_s, _ = _tf_subspace_partial(rep_sq, active, tf, lam=0.50, device=dev, prior_mask_t=pm_arg)
 
     rw_hd = _whiten_cross_corr(rep_dec, active, ev_d, vec_d, isp_d, tf, lam=lw_d, power=pw_d, device=dev)
     ev_h = ev_s * (((1.0 - lw_s) * ev_s + lw_s).pow(-2.0 * pw_s))
     nu_h_val = float((ev_h.sum().square() / ev_h.square().sum().clamp_min(1e-30)).clamp(min=2.0, max=float(max(dim, 2))).item())
     f_mp = min(1.0, max(0.0, nu_h_val / max(nu_mp, 1e-12)))
 
+    second = None
+    w_ref = w_cont * w_cont
+    if (is_native(dev)) and w_ref > 1e-4:
+        second = _whiten_cross_corr(rep_sq, active, ev_s, vec_s, isp_s, tf, lam=(1.0 - kappa) ** 2, power=0.5 * (1.0 - kappa), device=dev)
+    del rep_dec, ev_d, vec_d, ev_s, vec_s
     sgn_i8 = torch.where(p_oas != 0, torch.sign(p_oas), torch.where(rw_hd != 0, torch.sign(rw_hd), torch.sign(m80_s))).to(torch.int8)
     del p_oas
 
@@ -2161,20 +2383,6 @@ def infer_unified_grn(
     dir_cont = (1.0 - w_wide) * asym_tt_base + w_wide * dir_wide_real
     del asym_tt_base, dir_ko, dir_dl, dir_wide_real
 
-    if w_disc > 1e-3:
-        w_lava_lg, w_car_lg = _loo_gcv_lava_gram(rep_lg, active, tf, n_obs, dev)
-        gcv_tt = w_lava_lg[:, tf].abs()
-        mx_g = torch.maximum(gcv_tt, gcv_tt.T)
-        dir_gcv = torch.where(mx_g > 1e-12, gcv_tt / mx_g.clamp_min(1e-12), 1.0)
-        dir_disc = 0.85 * dir_gcv + 0.15 * inv_e
-        del gcv_tt, mx_g, dir_gcv
-    else:
-        w_lava_lg = w_car_lg = None
-        dir_disc = inv_e
-    del inv_e
-
-    dir_uni = w_cont * dir_cont + w_disc * dir_disc
-    del dir_disc
     sym_w = float(1.0 - w_cont * (1.0 - w_wide))
 
 
@@ -2184,12 +2392,12 @@ def infer_unified_grn(
         e_vec = torch.where(active, e, 0.0)
         is_g_sq, m_sq_mat = _unpack_rep(rep_sq, dev)
         tr_ec = float(e_vec.sum().item())
-        ewf = e_vec.float()
+        ewf = e_vec.to(work_dtype(torch))
         if is_g_sq:
             f2_ec = 0.0
             for i0 in range(0, g, 2048):
                 sl = slice(i0, min(i0 + 2048, g))
-                mg_sl = m_sq_mat[sl, :].to(device=dev, dtype=torch.float32)
+                mg_sl = m_sq_mat[sl, :].to(device=dev, dtype=work_dtype(torch))
                 f2_ec += float((mg_sl * ewf[sl, None] * ewf[None, :]).double().square().sum().item())
                 del mg_sl
         else:
@@ -2197,7 +2405,7 @@ def infer_unified_grn(
             ge = torch.zeros((m_r, m_r), dtype=torch.float64, device=dev)
             for j0 in range(0, g, 4096):
                 j1 = min(g, j0 + 4096)
-                zb = m_sq_mat[:, j0:j1].to(device=dev, dtype=torch.float32) * ewf[None, j0:j1]
+                zb = m_sq_mat[:, j0:j1].to(device=dev, dtype=work_dtype(torch)) * ewf[None, j0:j1]
                 ge.add_((zb @ zb.T).double())
                 del zb
             f2_ec = float(ge.square().sum().item())
@@ -2221,8 +2429,12 @@ def infer_unified_grn(
             c2_m = float(cs_off.square().mean().item())
             c4_m = float(cs_off.pow(4).mean().item())
             kurt_c = c4_m / max(c2_m * c2_m, 1e-12)
-            ev_cs = _fast_eigh(0.5 * (cs + cs.T))[0].clamp_min(0.0)
-            k_wick = 3.0 + 6.0 * float((ev_cs.pow(4).sum() / ev_cs.square().sum().square().clamp_min(1e-24)).item())
+            if is_native(dev):
+                tr2, tr4 = torch.even_traces(_symmetric(cs))
+                k_wick = 3.0 + 6.0 * float(tr4/max(tr2*tr2, 1.e-24))
+            else:
+                ev_cs = _fast_eigh(0.5 * (cs + cs.T))[0].clamp_min(0.0)
+                k_wick = 3.0 + 6.0 * float((ev_cs.pow(4).sum() / ev_cs.square().sum().square().clamp_min(1e-24)).item())
             nu_c_eiv = 1.0 / max(c2_m, 1e-6)
             m_atlas = max(0.0, kurt_c - k_wick) * (nu_g_eiv / max(nu_c_eiv, 1.0))
             w_multi = (m_atlas * m_atlas) / (m_atlas * m_atlas + max(nu_g_eiv, 1.0))
@@ -2241,7 +2453,7 @@ def infer_unified_grn(
     s2_eiv = torch.where(valid, (0.50 * t2_lg + 0.50 * (exc_lg / (e_tf_col + 0.30 * max(e_tf_bar, 0.10)))) * cm_r2, 0.0)
     del r_lg_tg_d, r2_lg_v, t2_lg, exc_lg
     r_bg_d = 0.40 * rw_hd.square() + 0.60 * s2_eiv
-    r_bg_sq = r_bg_d.float() if big_tg else r_bg_d
+    r_bg_sq = r_bg_d.to(work_dtype(torch)) if big_tg else r_bg_d
     del r_bg_d, s2_eiv
 
     d_max = max(float(dim) - 2.0, 2.0)
@@ -2252,8 +2464,8 @@ def infer_unified_grn(
     w_ang_raw = _predict_angular(
         rw_hd, torch.full_like(scale, nu_ang), e, tf, sc_ang, dim, valid, r_bg_sq=r_bg_sq, e_tf_exp=e_tf_exp
     ).abs()
-    del rw_hd, rep_dec, ev_d, vec_d, r_bg_sq
-    w_ang = (sgn_i8.to(torch.float32) * w_ang_raw.float()) if big_tg else (sgn_i8.to(torch.float64) * w_ang_raw)
+    del rw_hd, r_bg_sq
+    w_ang = (sgn_i8.to(work_dtype(torch)) * w_ang_raw.to(work_dtype(torch))) if big_tg else (sgn_i8.to(torch.float64) * w_ang_raw)
     del w_ang_raw
 
     def _rcw_u(mat_in: torch.Tensor, pure_m: bool) -> torch.Tensor:
@@ -2264,7 +2476,7 @@ def infer_unified_grn(
 
     mag_ps_add = 0.5 * _rcw_u(m80_s, False) + 0.5 * _rcw_u(p50_s, False)
     mag_ps_mul = 0.5 * _rcw_u(m80_s, True) + 0.5 * _rcw_u(p50_s, True)
-    del m80_s, p50_s, ev_s, vec_s
+    del m80_s, p50_s
     mag_ps = (1.0 - w_wide) * norm_fn(mag_ps_add, valid) + w_wide * norm_fn(mag_ps_mul, valid)
     del mag_ps_add, mag_ps_mul
 
@@ -2287,7 +2499,7 @@ def infer_unified_grn(
         del bc_comb
         mag_cont = (2.0 / 3.0) * norm_fn(mag_cont_lin, valid) + (1.0 / 3.0) * norm_fn(ko_dep.clone(), valid)
         del mag_cont_lin
-        sgn_f = sgn_i8.to(torch.float32 if big_tg else torch.float64)
+        sgn_f = sgn_i8.to(work_dtype(torch) if big_tg else torch.float64)
         w_ang_cont = sgn_f * (
             (4.0 / 7.0) * norm_fn(w_ang.abs(), valid)
             + (2.0 / 7.0) * norm_fn(wang_bc, valid)
@@ -2300,12 +2512,26 @@ def infer_unified_grn(
         mag_cont = mag_comp
 
     # Discrete scRNA-seq branch: Wiener column specificity (_col_hub_safe_valid) + LAVA/CAR (ZERO Schur-CATE lineage erasure!)
+    if w_disc > 1e-3:
+        w_lava_lg, w_car_lg = _loo_gcv_lava_gram(rep_lg, active, tf, n_obs, dev)
+        gcv_tt = w_lava_lg[:, tf].abs()
+        mx_g = torch.maximum(gcv_tt, gcv_tt.T)
+        dir_gcv = torch.where(mx_g > 1e-12, gcv_tt / mx_g.clamp_min(1e-12), 1.0)
+        dir_disc = 0.85 * dir_gcv + 0.15 * inv_e
+        del gcv_tt, mx_g, dir_gcv
+    else:
+        w_lava_lg = w_car_lg = None
+        dir_disc = inv_e
+    del inv_e
+
+    dir_uni = w_cont * dir_cont + w_disc * dir_disc
+    del dir_disc
     k_conf_sc = 0
     if w_disc > 1e-3:
         th50_lg, d50_lg = _woodbury_precision(rep_lg, active, ev_l, vec_l, isp_l, tf, lam=0.50, device=dev)
         del ev_l, vec_l
-        hub50_lg = _norm_col_safe_f32(th50_lg, valid) if big_tg else _rms_norm_valid(_col_hub_safe_valid(th50_lg, valid), valid)
-        pcorr50 = th50_lg.abs().float() if big_tg else th50_lg.abs()
+        hub50_lg = _norm_col_safe_compact(th50_lg, valid) if big_tg else _rms_norm_valid(_col_hub_safe_valid(th50_lg, valid), valid)
+        pcorr50 = th50_lg.abs().to(work_dtype(torch)) if big_tg else th50_lg.abs()
         del th50_lg
         pcorr50 = pcorr50 / (d50_lg[tf, None] * d50_lg[None, :]).sqrt().to(pcorr50.dtype)
         del d50_lg
@@ -2315,7 +2541,7 @@ def infer_unified_grn(
 
         w_lava_lg[:, tf] = 0.5 * (w_lava_lg[:, tf].abs() + w_lava_lg[:, tf].abs().T) * w_lava_lg[:, tf].sign()
         w_car_lg[:, tf] = 0.5 * (w_car_lg[:, tf].abs() + w_car_lg[:, tf].abs().T) * w_car_lg[:, tf].sign()
-        dt_w = torch.float32 if big_tg else torch.float64
+        dt_w = work_dtype(torch) if big_tg else torch.float64
         w_lf = w_lava_lg.to(dt_w); del w_lava_lg
         w_cf = w_car_lg.to(dt_w); del w_car_lg
         e_gcv = w_lf.double().square().sum(dim=0, keepdim=True).sqrt().to(dt_w)
@@ -2331,7 +2557,7 @@ def infer_unified_grn(
         del ev_l, vec_l
         w_sc_atlas = mag_comp.clone()
 
-    sgn_f_out = sgn_i8.to(torch.float32 if big_tg else torch.float64)
+    sgn_f_out = sgn_i8.to(work_dtype(torch) if big_tg else torch.float64)
     w_prec = sgn_f_out * ((1.0 - w_cubic) * mag_comp + w_cubic * mag_cont)
     del mag_comp, mag_cont, sgn_i8
     w_prec.masked_fill_(~valid, 0.0)
@@ -2347,7 +2573,6 @@ def infer_unified_grn(
 
 
     wb_abs_c = norm_fn(w_core.abs(), valid)
-    w_ref = w_cont * w_cont
     add_c = torch.zeros_like(wb_abs_c)
     if w_ref > 1e-4:
         rv_vc, ac_vc, m_vc = _build_vdw_rep(profile_sub, scale, dev)
@@ -2357,23 +2582,27 @@ def infer_unified_grn(
         del rv_vc, ev_vc, vec_vc
         vdw_ang_c = _predict_angular(rw_vc, torch.full_like(scale, float(max(m_vc - 2, 4))), e, tf, scale, min(dim, m_vc), valid).abs()
         del rw_vc
-        add_c.add_(norm_fn(vdw_ang_c.float() if big_tg else vdw_ang_c, valid), alpha=0.25 * f_eff * w_ref)
+        add_c.add_(norm_fn(vdw_ang_c.to(work_dtype(torch)) if big_tg else vdw_ang_c, valid), alpha=0.25 * f_eff * w_ref)
         del vdw_ang_c
         gn_c = max(0, g_act - t)
         if gn_c >= 3:
             p_ct_c, k_conf_c = schur_cate_partial_from_rep(rep_lg, active, tf, n_obs, dev, included_np=valid_np)
             k_conf_sc = max(k_conf_sc, k_conf_c)
-            ct_c_hub = _norm_rcw_inplace_f32(p_ct_c.abs().float(), valid, pure_mult=True) if big_tg else _rcw_pure_mult_valid(p_ct_c.abs(), valid)
+            ct_c_hub = _norm_rcw_inplace_f32(p_ct_c.abs().to(work_dtype(torch)), valid, pure_mult=True) if big_tg else _rcw_pure_mult_valid(p_ct_c.abs(), valid)
             ct_c_hub[:, tf] = 0.5 * (ct_c_hub[:, tf].abs() + ct_c_hub[:, tf].abs().T)
             f_ntf = (float(gn_c) / float(max(g_act, 1))) ** 2
             add_c.add_(norm_fn(ct_c_hub, valid), alpha=0.25 * w_ref * f_ntf)
             del p_ct_c, ct_c_hub
-        ev_zs, vec_zs, isp_zs = _eig_from_rep(rep_sq, active, dev, tf=tf, n_obs=n_obs)
-        rw_zca = _whiten_cross_corr(rep_sq, active, ev_zs, vec_zs, isp_zs, tf, lam=(1.0 - kappa) ** 2, power=0.5 * (1.0 - kappa), device=dev)
-        del ev_zs, vec_zs
+        if second is None:
+            ev_zs, vec_zs, isp_zs = _eig_from_rep(rep_sq, active, dev, tf=tf, n_obs=n_obs)
+            rw_zca = _whiten_cross_corr(rep_sq, active, ev_zs, vec_zs, isp_zs, tf, lam=(1.0 - kappa) ** 2, power=0.5 * (1.0 - kappa), device=dev)
+            del ev_zs, vec_zs
+        else:
+            rw_zca = second
+            del second
         ang_zca = _predict_angular(rw_zca, torch.full_like(scale, max(float(dim) - 2.0, 2.0)), e, tf, scale, dim, valid).abs()
         del rw_zca
-        add_c.add_(norm_fn(ang_zca.float() if big_tg else ang_zca, valid), alpha=0.25 * w_ref * ((1.0 - kappa) ** 2))
+        add_c.add_(norm_fn(ang_zca.to(work_dtype(torch)) if big_tg else ang_zca, valid), alpha=0.25 * w_ref * ((1.0 - kappa) ** 2))
         del ang_zca
 
     w_final = w_core.sign() * (wb_abs_c + add_c)

@@ -435,7 +435,7 @@ def test_v213_edge_cases_empty_tiny_dof_and_silent_tf():
         Nomos(device="cpu").fit(X_bad, tf_names=[0, 1])
 def test_prior_mask_dataframe_ndarray_tensor_and_cuda():
     import warnings
-    import torch
+    torch = pytest.importorskip("torch")
 
     rng = np.random.default_rng(2026)
     n, g = 300, 24
@@ -1076,7 +1076,7 @@ def test_simulate_perturbation_3cell_arm_and_unexpressed_crispra_tf():
 
 def test_big_tg_rcw_hub_parity_8m_boundary():
     """Verify _norm_rcw_inplace_f32(pure_mult=False) matches _rcw_hub_abs_valid + _rms_norm_valid."""
-    import torch
+    torch = pytest.importorskip("torch")
     from nomos._response import _rcw_hub_abs_valid, _rms_norm_valid, _norm_rcw_inplace_f32
     rng = np.random.default_rng(106)
     M = torch.as_tensor(rng.normal(0.0, 1.0, size=(64, 128)), dtype=torch.float64)
@@ -1090,7 +1090,7 @@ def test_big_tg_rcw_hub_parity_8m_boundary():
 
 
 def test_ill_conditioned_gram_and_nonneg_loo_gcv():
-    import torch
+    torch = pytest.importorskip("torch")
     from nomos._response import _loo_gcv_lava_gram, _tf_subspace_partial
 
     rng = np.random.default_rng(707)
@@ -1248,7 +1248,7 @@ def test_monotone_depth_recall_5000_umi():
 def test_high_rank_k12_k24_latent_program_null():
     """Ensure shared latent-program count nulls at rank K=12 and K=24 produce 0 false calls."""
     import scipy.sparse as sp
-    import torch
+    torch = pytest.importorskip("torch")
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     for k_lat, sd in ((12, 1), (24, 0)):
         rng = np.random.default_rng(sd)
@@ -1271,7 +1271,7 @@ def test_zero_6000_gene_estimator_step():
 
 def test_adversarial_tf_and_gene_permutation_invariance_above_6000():
     """Verify primal G > 6,000 + T = 150 is invariant to adversarial regulator reversal and gene permutation."""
-    import torch
+    torch = pytest.importorskip("torch")
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     rng = np.random.default_rng(6100)
     # Test primal (n >= g) above 6,000 genes on CUDA, or compact primal size on CPU.
@@ -1299,7 +1299,7 @@ def test_adversarial_tf_and_gene_permutation_invariance_above_6000():
 
 def test_dual_vs_primal_exact_parity_across_n_eq_g():
     """Verify Dual (N < G) and Primal (N >= G) evaluate identical nu_g_eiv and spectral operators (<= 1e-5 rel L2, 0 flips)."""
-    import torch
+    torch = pytest.importorskip("torch")
     from nomos._measurement import _ActiveColumnView
     from nomos._response import infer_unified_grn
     from nomos._evidence import conditional_ranks, qvalues
@@ -1329,9 +1329,9 @@ def test_dual_vs_primal_exact_parity_across_n_eq_g():
     orig_dual = _mm._dual_exact_factors_and_fdr
     try:
         # Force measure_expression to execute the primal streaming Gram path by temporarily raising n >= g check via wrapper:
-        src_m = open(_mm.__file__).read()
+        src_m = open(_mm.__file__, encoding="utf-8").read()
         assert "    if n < g:" in src_m
-        ns_p = {}
+        ns_p = {"__name__": "nomos._measurement", "__package__": "nomos"}
         exec(compile(src_m.replace("    if n < g:", "    if False:"), _mm.__file__, "exec"), ns_p)
         z_sq_p, z_lg_p, psub_p, e_p, sc_p, dim_p, _, _, fb_p = ns_p["measure_expression"](
             xv, np.zeros(n, dtype=np.int64), dev, chunk_size=8192, compute_fdr=True, tf_idx=np.arange(t, dtype=np.int64)
@@ -1354,7 +1354,7 @@ def test_dual_vs_primal_exact_parity_across_n_eq_g():
 
 def test_cp10k_and_log1p_cp10k_broad_confounder_zero_fp():
     """Ensure broad single-factor confounders produce 0 false calls on raw counts, CP10k, and log1p(CP10k)."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     rng = np.random.default_rng(705)
@@ -1375,7 +1375,7 @@ def test_cp10k_and_log1p_cp10k_broad_confounder_zero_fp():
 def test_lognormal_heteroskedastic_clipped_k6_program_zero_fp():
     """Ensure log-normal baseline heteroskedastic clipped K=6 Poisson programs produce 0 false calls."""
     import scipy.sparse as sp
-    import torch
+    torch = pytest.importorskip("torch")
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     rng = np.random.default_rng(0)
@@ -1485,7 +1485,7 @@ def test_response_smooth_across_w_cont_and_n_eq_g():
     assert d_across < 1.5 * max(d_above, 0.05), f"Step jump at N==G: d_above={d_above:.4f}, d_across={d_across:.4f}"
 def test_big_tg_8m_refinement_and_w_cont_smooth():
     """Continuous refinement runs smoothly across e_tf_bar=0.50 with zero step jump."""
-    import torch
+    torch = pytest.importorskip("torch")
     from nomos._response import infer_unified_grn
 
     rng = np.random.default_rng(707)
@@ -1651,7 +1651,7 @@ def test_row_permutation_invariance_1024_to_4096_sparse_counts():
 def test_dual_primal_125_module_spike_cap_parity():
     """Dual and Primal spike caps must both be 96 so 125-module Dual and forced Primal match to < 1e-5."""
     import nomos._response as nr
-    import torch
+    torch = pytest.importorskip("torch")
 
     rng = np.random.default_rng(999)
     n, g, t = 520, 640, 15
@@ -1733,7 +1733,7 @@ def test_readme_quickstart_runs():
 
 def test_schur_cate_n_just_below_g_over_60m_fdr_off():
     """Fit with G_det - T_det <= N < G_det and N * G_det > 60M must not crash when zm_ref is CPU-resident (FDR off)."""
-    import torch
+    torch = pytest.importorskip("torch")
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     rng = np.random.default_rng(7900)
     n, g, t = 7900, 8000, 300
@@ -1745,7 +1745,7 @@ def test_schur_cate_n_just_below_g_over_60m_fdr_off():
 
 def test_schur_cate_n_just_below_g_over_60m_fdr_on():
     """Fit with G_det - T_det <= N < G_det and N * G_det > 60M must complete cleanly with 0 false calls (FDR on)."""
-    import torch
+    torch = pytest.importorskip("torch")
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     rng = np.random.default_rng(7901)
     n, g, t = 7900, 8000, 300
@@ -2038,7 +2038,7 @@ def test_small_t_confounders_t2_and_t3_zero_fp():
 
 def test_exposure_link_n20000_cp10k_log1p_exact_parity():
     """At N=20,000, exact real-row exposure link fit must recover c_link ~= 0 on raw/CP10k and log-link on log1p."""
-    import torch
+    torch = pytest.importorskip("torch")
     from nomos._measurement import _ActiveColumnView, _fit_exposure_link
 
     rng = np.random.default_rng(303)
@@ -2083,7 +2083,7 @@ def test_strong_beta_regulon_monotonicity():
 
 def test_predict_angular_no_inverse_e_tf_rank_inversion():
     """_predict_angular must NOT rank TFs inversely by EIV reliability e_tf (guards against hidden=(1-e_u*e_v)/dim inversion)."""
-    import torch
+    torch = pytest.importorskip("torch")
     from scipy.stats import spearmanr
     from nomos._response import _predict_angular
 
@@ -2219,7 +2219,7 @@ def test_channel_d_equal_depth_per_cell_zscore_zero_fp():
 
 def test_exact_1024_eigensolve_and_fp32_orth_parity():
     """Medium-G (128 < G <= 1024) primal and dual eigensolves match exact torch.linalg.eigh to < 1e-11."""
-    import torch
+    torch = pytest.importorskip("torch")
     from nomos._response import _det_orthonormal_cols, _dual_subspace_and_moments, _primal_subspace_and_moments
 
     rng = np.random.default_rng(51)
@@ -2315,7 +2315,7 @@ def test_single_tf_sign_flip_bipolar_symmetry():
 
 def test_boxcox_per_column_extreme_scale_invariance():
     """Zero-anchored Box-Cox must be invariant to simultaneous 1e12 and 1e-9 per-column scaling."""
-    import torch
+    torch = pytest.importorskip("torch")
     from nomos._response import _unclosed_boxcox_and_knockout
     rng = np.random.default_rng(7)
     x_pos = np.abs(rng.normal(size=(160, 40))) + 0.05

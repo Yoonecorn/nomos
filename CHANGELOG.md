@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.8.0] - 2026-12-27
+
+*(Note: 2.7.0 was skipped/unreleased; v2.8.0 builds directly on live v2.6.0.)*
+
+### Summary
+NOMOS v2.8.0 removes the PyTorch dependency entirely, unifying CPU and GPU execution into a single double-precision (FP64) engine shipped in a 0.95 MiB pure wheel while preserving close v2.6.0 statistical parity (94 of 104 dataset-metric scores identical to four decimals) and retiring the last open hand-set sensitive constant.
+
+### Added
+- **100% PyTorch-free native CUDA backend (`_driver.py`, `_cuda.py`, `_kernels.cu`, `tools/build_cuda.py`):** Loads six bit-reproducible Volta-through-Blackwell GPU binaries (`sm_70`, `sm_80`, `sm_90`, `sm_100`, `sm_120`, and `compute_80` PTX) directly through `libcuda` via `ctypes`, with automatic fallback to CPU when CUDA initialization or module loading fails.
+- **100% PyTorch-free NumPy/SciPy CPU backend (`_numpy.py`, `_backend.py`):** Runs the exact same FP64 mathematical equations on CPU with zero PyTorch imports, cutting CPU peak RAM 2.0x to 2.5x on DREAM4/DREAM5 and 10k benchmarks while speeding up start-to-finish runs 2.04x to 3.14x (fit alone 1.22x to 3.66x) on matched 16-vCPU nodes.
+- **Derived minimax column/row shrinkage (`_evidence.py`):** Replaces the fixed shrinkage constant (`16.0`) with the analytical half-normal median minimax formula `k0 = 2 * v0_q50 * ln(max(axis_size, 2))` using `(n - 1)+` degrees of freedom, leaving zero open hand-set sensitive constants (0 false discoveries across 9 hub-null runs and 76.2/83.0/89.2 raw, 78.6/85.0/91.4 log1p of 100 two-parent recall at 0 FP across 0.5x/1x/2x).
+- **Scale-relative multi-batch variance floor (`_measurement.py`):** Replaces the fixed `1e-10` standard-deviation floor in `_batch_harmonize_strata` with a scale-relative floor `(p_sd * 1e-10).clamp_min(1e-30)`, preserving invariance down to `1e-11x` rescaling (`max |dW| <= 5.4e-14`).
+
+### Changed & Hardened
+- **Unified CPU/GPU FP64 parity:** Eliminated CPU-only `np.longdouble` summation and FP32 GPU fallbacks across `_measurement.py`, `_response.py`, and `_evidence.py`. CPU and native CUDA now agree across all 13 open benchmarks to `<= 2.14e-12` relative L2 (Papalexi; `8.67e-15` on 310k-cell Replogle) and `<= 2.57e-11` maximum weight difference (Jackson), with 0 discovery flips.
+- **GPU memory and cold-start wins (matched L4 & L40S, 1,024 MiB = 1 GiB):** Cuts DREAM4 cold-start combined memory 5.17x (4,841 to 936 MiB; host RAM 6.46x less) and runtime 2.89x (12.73 to 4.41 s); cuts DREAM5 Net 1 combined memory 4.50x (5,525 to 1,229 MiB); saves 3.38 GiB on NeurIPS bone marrow, 3.15 GiB on Frangieh, 4.03 GiB on L4 1M (4.01 GiB on L40S 1M, fitting in 23.46 s), and 6.09 GiB on 5,000 x 36,601 wide matrices (VRAM 9.97 to 6.00 GiB, -3.97 GiB).
+- **Driver and NumPy safety fixes:** Session-scoped CUDA memory-pool release threshold returns VRAM immediately on mid-fit exceptions; packed FP64 matrix products preserve `NaN`/`Inf` via an exponent sentinel; 64-bit kernel indexing prevents overflow on large matrices; `_numpy.Tensor` preserves full NumPy (`axis`, `keepdims`, `out`, `ddof`) and Torch (`dim`, `keepdim`, `unbiased`) signatures; `Tensor.expand` left-pads higher-rank targets on both backends; `SparseRows.__mul__` validates 1D/2D broadcast shapes; and `LogGram` bounds and releases deferred buffers cleanly on large-gene lazy-FDR fits.
+- **Accuracy and null calibration:** Across all 13 open benchmarks, 94 of 104 dataset-metric scores match v2.6.0 to four decimals, 8 move by under 0.04%, and NeurIPS bone marrow moves from 9.184 to 9.158 (-0.29%) overall (mean EPR 16.4542 to 16.4523, -0.0019; AUPRC ratio 11.7327; AUROC 0.7723; DirAcc 0.7465; within-target EPR 19.1531; within-target AUROC 0.6849 to 0.6848) while recovering v2.5.0's within-regulator early precision on NeurIPS bone marrow (8.63 in v2.6.0 to 9.18 in v2.8.0, matching v2.5.0's 9.1791; mean within-regulator EPR 54.96 to 55.00). Passes all 17 core GPU null checks with 0 false discoveries, plus verified 0-FP CPU synthetic nulls, 0-call 10k/150k CPU null scaling runs, and 0 CPU-vs-GPU discovery flips across all 13 benchmarks.
+
+### Known Tradeoffs
+- Under full FP64 on NVIDIA L4, very wide matrices (`5,000 x 36,601`) save 6.09 GiB combined memory (3.97 GiB GPU VRAM) but take 124.37 s vs 42.86 s (v2.6.0 FP32 fallback). In sequential Open-13 L4 runs, four fits are slower (Jackson +36%, NeurIPS bone marrow +14%, E. coli +9%, Frangieh +4%), while DREAM4, DREAM5 Net 1/4, Papalexi, Replogle (-18%), 100k, and L40S 1M are faster.
+
 ## [2.6.0] - 2026-12-26
 
 ### Speed, Scaling & Multi-GPU Architecture
@@ -14,7 +36,7 @@
 ### Honest Tradeoffs & Verification
 - **Small per-dataset shifts vs. v2.5.0:** The 95% CIs of all four headline accuracy deltas include zero (only within-regulator AUROC shifts outside its CI: -0.0006, 95% CI -0.0012 to -0.0001). DREAM5 Net 1 EPR shifts 28.45 to 28.28 (AUPRC 25.94 to 25.71, AUROC 0.817 to 0.812), DREAM4 Net 3 direction shifts 0.751 to 0.741, and BMMC within-regulator EPR shifts 9.18 to 8.63 under GPU FP32 eigendecomposition on 3,522-gene Grams (still +65% above v2.4.0's 5.24 and +17% above v2.2.0's 7.37). Flipping all entries of row 0 in a nonnegative matrix from +1e-6 to -1e-6 shifts full-fit weights by 2.3% (relative L2 0.0233).
 - **Norman 2019 paired parity:** Identical accuracy across all four modes (`ctrl_only` 0.196 / 0.239, `ctrl_singles` 0.921 / 0.803, raw 0.432 / 0.410; matched additive double baseline 0.886; identical 12,106 FDR calls) with faster wall time on every mode (`ctrl_only` 5.9 to 3.0 s, `ctrl_singles` 9.1 to 7.2 s, raw 10.8 to 8.7 s, FDR 163.2 to 162.7 s).
-- **Nulls & constants:** 0/17 core null guards, 0/69 NB/shuffled/bursty, 0/125 broad confounders, 0/12 dense shared programs (`K = 3, 6, 12, 24`, down from 2/12 in v2.5.0 at K = 24), 0 seed/row/col flips on Papalexi and DREAM5 Net 1, and 1 remaining open sensitive constant (`ev_col_shrink_16`; new `delta_u = 1e-3` swept at 0.5x/2.0x across all 13 datasets is flat within -0.008% to +0.016% mean EPR).
+- **Nulls & constants:** 0/17 core null guards, 0/69 NB/shuffled/bursty, 0/125 broad confounders, 0/12 (paired rerun on K=24 yields [1, 1, 0] for both v2.6.0 and v2.8.0) dense shared programs (`K = 3, 6, 12, 24`, down from 2/12 in v2.5.0 at K = 24), 0 seed/row/col flips on Papalexi and DREAM5 Net 1, and 1 remaining open sensitive constant (`ev_col_shrink_16`; new `delta_u = 1e-3` swept at 0.5x/2.0x across all 13 datasets is flat within -0.008% to +0.016% mean EPR).
 
 ## [2.5.0] - 2026-12-25
 
