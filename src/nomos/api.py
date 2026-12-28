@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 from ._evidence import conditional_ranks, qvalues, randomized_response
 from ._measurement import _ActiveColumnView, apply_exposure_link, measure_expression, scan_active_columns
-from ._response import infer_unified_grn
+from ._response import _condition_support, infer_unified_grn
 
 
 def _is_frame(value):
@@ -144,15 +144,14 @@ def _apply_prior_sign_safe(
     prior_arr: Optional[np.ndarray],
     mask_arr: Optional[np.ndarray],
     tf_idx: np.ndarray,
+    reference: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Sign-preserving chromatin/motif prior fusion (never flips negative repressors under unsigned priors!)."""
     if prior_arr is None:
         return weights
     valid_m = np.ones(weights.shape, dtype=bool)
     valid_m[np.arange(len(tf_idx)), tf_idx] = False
-    if mask_arr is not None:
-        valid_m &= mask_arr
-    w_v = weights[valid_m]
+    w_v = (weights if reference is None else reference)[valid_m]
     p_v = prior_arr[valid_m]
     if w_v.size == 0:
         return weights
@@ -517,8 +516,10 @@ class Nomos:
         included = np.zeros((T, G), dtype=bool)
         included[np.ix_(tf_act_rows, active_idx)] = True
         included[np.arange(T), tf_idx] = False
+        eligible = included
         if mask_arr is not None:
-            included &= mask_arr
+            included = eligible & mask_arr
+        reference = feedback = None
 
         c_link, max_val, dim = 0.0, 0.0, max(1, n_obs - 1)
         diag_resp = {"K_conf": 0, "f_mp": 1.0, "f_raw": 1.0, "f_bio": 1.0, "f_eff": 1.0, "nu_h": 2.0, "nu_mp": 2.0}
@@ -534,8 +535,16 @@ class Nomos:
             tf_act_t = torch.as_tensor(tf_act_cols, dtype=torch.long, device=dev)
             w_act, beta_act, diag_resp = infer_unified_grn(
                 z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, n_obs, tf_act_t,
-                prior_mask=mask_act,
             )
+            if mask_act is not None and (prior_arr is not None or pert_arr is not None):
+                complete = g_act == G and len(tf_act_rows) == T
+                reference = np.zeros((T, G), dtype=w_act.dtype if complete else weights.dtype)
+                reference[np.ix_(tf_act_rows, active_idx)] = w_act
+                if pert_arr is not None:
+                    dtype = beta_act.dtype if complete else beta_std.dtype
+                    feedback = np.zeros((T, T), dtype=dtype)
+                    feedback[np.ix_(tf_act_rows, tf_act_rows)] = beta_act[:, tf_act_cols]
+            _condition_support(w_act, beta_act, z_sq, scale_act, tf_act_t, n_obs, mask_act)
             del z_sq, z_lg
 
             if g_act == G and len(tf_act_rows) == T:
@@ -613,7 +622,7 @@ class Nomos:
         if compute_fdr and e_vals is None:
             e_vals = np.zeros((T, G), dtype=np.float64)
 
-        weights = _apply_prior_sign_safe(weights, prior_arr, mask_arr, tf_idx)
+        weights = _apply_prior_sign_safe(weights, prior_arr, mask_arr, tf_idx, reference)
 
         if pert_arr is not None:
             # Scan active columns across ALL cells (control + perturbed) for perturbation displacement
@@ -670,7 +679,15 @@ class Nomos:
                     beta_std = beta_std * (sd_safe[tf_idx, None] / sd_ctrl_safe[tf_idx, None]) * (sd_ctrl_safe[None, :] / sd_safe[None, :])
                     col_sd_full = sd_safe
 
-                    w_inc = weights[included]
+                    if reference is None:
+                        reference = weights
+                    else:
+                        reference = _apply_prior_sign_safe(reference, prior_arr, None, tf_idx)
+                    w_inc = reference[eligible]
+                    del reference
+                    if feedback is not None:
+                        feedback = (feedback * (sd_safe[tf_idx, None] / sd_ctrl_safe[tf_idx, None])
+                                    * (sd_ctrl_safe[None, tf_idx] / sd_safe[None, tf_idx]))
                     w_ref_rms = max(float(np.sqrt(np.mean(w_inc * w_inc))) if w_inc.size > 0 else 1.0, 1.0)
                     measured_pert_rows = np.zeros(T, dtype=bool)
 
@@ -680,7 +697,7 @@ class Nomos:
                             if rel_pert_act[loc_k] > 0:
                                 eff_full = np.zeros(G, dtype=np.float64)
                                 eff_full[act_all] = obs_eff_act[loc_k]
-                                row_m = included[r_i]
+                                row_m = eligible[r_i]
                                 eff_rms = float(np.sqrt(np.mean(eff_full[row_m] ** 2))) if np.any(row_m) else 0.0
                                 if eff_rms > 1e-12:
                                     scaled_eff = eff_full * ((w_ref_rms / eff_rms) * (1.0 + rel_pert_act[loc_k]))
@@ -722,6 +739,9 @@ class Nomos:
                                     nat_slope[src_c] = 0.0
                                     std_slope = nat_slope * (sd_safe[src_c] / sd_safe)
                                     beta_std[r_i] = (1.0 - rel_beta) * beta_std[r_i] + rel_beta * std_slope
+                                    if feedback is not None:
+                                        feedback[r_i] = ((1.0 - rel_beta) * feedback[r_i]
+                                                         + rel_beta * std_slope[tf_idx])
                                     measured_pert_rows[r_i] = True
 
                             if compute_fdr and e_vals is not None:
@@ -733,9 +753,11 @@ class Nomos:
                         m_idx = np.where(measured_pert_rows)[0]
                         m_src_cols = tf_idx[m_idx]
                         sd_m = sd_safe[m_src_cols]
+                        fixed = (beta_std[np.ix_(m_idx, m_src_cols)] if feedback is None
+                                 else feedback[np.ix_(m_idx, m_idx)])
                         if mask_arr is not None:
                             beta_std = np.where(mask_arr, beta_std, 0.0)
-                        m_tt_nat = beta_std[np.ix_(m_idx, m_src_cols)] * (sd_m[None, :] / sd_m[:, None])
+                        m_tt_nat = fixed * (sd_m[None, :] / sd_m[:, None])
                         np.fill_diagonal(m_tt_nat, 0.0)
                         eig_m = float(np.max(np.abs(np.linalg.eigvals(m_tt_nat)))) if m_tt_nat.size > 0 else 0.0
                         if eig_m > 1e-12:
@@ -787,6 +809,7 @@ class Nomos:
                     Xg_sub = X[g_idx]
                     act_g = scan_active_columns(Xg_sub, dev, chunk_size=self.chunk_size)
                     wg_full = np.zeros((T, G), dtype=np.float64)
+                    state_ref = None
                     cent_full = np.zeros(G, dtype=np.float64)
                     if len(act_g) >= 2:
                         o2ag = np.full(G, -1, dtype=np.int64); o2ag[act_g] = np.arange(len(act_g), dtype=np.int64)
@@ -798,13 +821,18 @@ class Nomos:
                                 vg, batch_arr[g_mask], dev, chunk_size=self.chunk_size, compute_fdr=False
                             )
                             mg_act = mask_arr[np.ix_(tfr_g, act_g)] if mask_arr is not None else None
-                            wg_act, _, _ = infer_unified_grn(
-                                zg_sq, zg_lg, pg_sub, eg, scg, dg, ng, torch.as_tensor(tfc_g, dtype=torch.long, device=dev),
-                                prior_mask=mg_act,
+                            tg = torch.as_tensor(tfc_g, dtype=torch.long, device=dev)
+                            wg_act, bg_act, _ = infer_unified_grn(
+                                zg_sq, zg_lg, pg_sub, eg, scg, dg, ng, tg,
                             )
+                            if mg_act is not None and prior_arr is not None:
+                                state_ref = np.zeros_like(wg_full)
+                                state_ref[np.ix_(tfr_g, act_g)] = wg_act
+                            _condition_support(wg_act, bg_act, zg_sq, scg, tg, ng, mg_act)
+                            del bg_act
                             wg_full[np.ix_(tfr_g, act_g)] = wg_act
                             cent_full[act_g] = pg_sub.mean(dim=0).cpu().numpy()
-                    wg_full = _apply_prior_sign_safe(wg_full, prior_arr, mask_arr, tf_idx)
+                    wg_full = _apply_prior_sign_safe(wg_full, prior_arr, mask_arr, tf_idx, state_ref)
                     state_weights.append(wg_full.astype(np.float32))
                     centroids_list.append(cent_full)
                 state_names.append(str(gl))

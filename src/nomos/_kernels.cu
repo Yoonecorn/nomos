@@ -1085,3 +1085,29 @@ extern "C" __global__ void partial_scale(Matrix<double> a, View row, View col,
     if (target) a.at(i,j)=x/sqrt(scale+x*x);
     else a.at(i,j)=i==j ? 0. : -x/sqrt(scale);
 }
+
+
+// Fused exposure link + rate/signed_sqrt/signed_log1p/abs/occupancy views in one pass.
+extern "C" __global__ void rate_views(
+    View rt, View sq, View lg, View ms, View oc,
+    View blk, View denom, View wref,
+    idx n, idx g, double scale, double c, double base, int use_link, int use_w) {
+    const idx p = idx(blockIdx.x) * blockDim.x + threadIdx.x;
+    const idx count = n * g;
+    if (p >= count) return;
+    const idx i = p / g, j = p % g;
+    const double x = blk.at(0, i, j);
+    double prof = x;
+    if (use_link) {
+        const double u = fmin(fabs(x) / scale, 1.);
+        prof = ((x > 0.) - (x < 0.)) * (expm1(c * u) / base);
+    }
+    const double r = prof / denom.at(0, 0, i);
+    const double ar = fabs(r);
+    rt.put(p, r);
+    sq.put(p, copysign(sqrt(ar), r));
+    lg.put(p, copysign(log1p(double(g) * ar), r));
+    const double w = use_w ? wref.at(0, 0, j) : 1.;
+    if (ms.ptr) ms.put(p, ar * w);
+    if (oc.ptr) oc.put(p, (x != 0. ? 1. : 0.) * w);
+}

@@ -823,7 +823,7 @@ def _descriptor(x):
     return _Matrix(x.address,row,col,batch)
 
 
-def _matmul(a,b,out=None):
+def _matmul(a,b,out=None,alpha=1.0):
     left,right=a.ndim==1,b.ndim==1
     if out is None and a.device is b.device:
         if left and b.ndim==2 and len(a)==b.shape[0]:
@@ -846,8 +846,9 @@ def _matmul(a,b,out=None):
     if not _float(dt):
         raise TypeError('Expected a floating-point product')
     a,b=a.to(dt),b.to(dt)
-    if (not outer and dt==float64 and a.device.capability>=80
-            and m>=64 and n>=32 and k>=32 and m*n>=64*32*a.device.multiprocessors):
+    if (alpha==1.0 and not outer and dt==float64 and a.device.capability>=80 and (
+            (m>=64 and n>=32 and k>=32 and m*n>=64*32*a.device.multiprocessors)
+            or (m>=16 and n>=16 and k>=16 and max(m,n,k)>=256 and m*n*k>=16_000_000))):
         if out is not None and (out.shape!=(m,n) or out.dtype!=dt or out.device is not a.device):
             raise ValueError('Incompatible accumulator')
         sym=m==n and a.address==b.address and a.strides==b.strides[::-1]
@@ -868,7 +869,7 @@ def _matmul(a,b,out=None):
         number=D if dt==float64 else ct.c_float
         grid=((n+width-1)//width,(m+width-1)//width,batch)
         c.device.launch(name,grid,(16,16,1),_descriptor(c),_descriptor(a),_descriptor(b),
-                        I(m),I(n),I(k),number(1),number(out is not None),I(sym))
+                        I(m),I(n),I(k),number(alpha),number(out is not None),I(sym))
     if left:
         c=c.squeeze(-2)
     return c.squeeze(-1) if right else c
@@ -932,7 +933,7 @@ def _cooperative_matrix(x):
         return False
     n=len(x)
     return (x.device.cooperative and x.device.capability>=70 and x.shape[1]==n
-            and n>=256 and n*8+256<=x.device.shared_bytes)
+            and 256<=n<=4096 and n*8+256<=x.device.shared_bytes)
 
 
 def _dense_eigenpairs(x,columns,extent=None):
@@ -1102,7 +1103,7 @@ def packed_product(a,b=None,*,out=None):
     # The packed input is reused by every adjacent output tile. Contract
     # by full groups of 32 contiguous words; bound live packing workspace.
     packed_rows=((m+63)//64)*64+(0 if b is None else ((n+63)//64)*64)
-    step=32*min(tiles,max(1,a.device.cache_bytes//(digits*packed_rows*32)))
+    step=32*min(tiles,max(1,(2*a.device.cache_bytes)//(digits*packed_rows*32)))
     for first in range(0,k,step):
         band=slice(first,first+step)
         out=_packed_panel(a[:,band],None if b is None else b[:,band],out=out)
@@ -1227,12 +1228,36 @@ class LogGram:
         self.n,self.g,self.blocks=n,g,blocks
         self.gram=None
 
+    def moments_and_gram(self, device):
+        """Single-scan shifted-mean moments (s1, s2_centered) and centered Gram (0 catastrophic cancellation!)."""
+        self.device = device
+        self.gram = zeros((self.g, self.g), float64, device)
+        mu0 = None
+        s1 = zeros(self.g, float64, device)
+        s2 = zeros(self.g, float64, device)
+        for _, x in self.blocks():
+            if mu0 is None:
+                mu0 = x.mean(dim=0)
+            xc = x - mu0
+            s1.add_(xc.sum(dim=0))
+            s2.add_(inner(xc, xc, dim=0))
+            self.gram.addmm_(xc.T, xc)
+            del xc
+        if mu0 is None:
+            mu0 = zeros(self.g, float64, device)
+        delta = s1 / float(max(self.n, 1))
+        self.mu = mu0 + delta
+        var = (s2 / float(max(self.n, 1)) - delta.square()).clamp_min(0.0)
+        self.gram.addmm_((-float(self.n)) * delta[:, None], delta[None, :])
+        return self.mu, var
+
     def standardize(self,mu,inv_std):
         self.mu,self.inv,self.device=mu,inv_std,mu.device
-        self.gram=zeros((self.g,self.g),float64,self.device)
-        for _,x in self.blocks():
-            centered=x-self.mu
-            self.gram.addmm_(centered.T,centered)
+        if self.gram is None:
+            self.gram=zeros((self.g,self.g),float64,self.device)
+            for _,x in self.blocks():
+                centered=x-self.mu
+                self.gram.addmm_(centered.T,centered)
 
     def cross(self,left,right):
         return self.gram[left[:,None],right[None,:]]*self.inv[left,None]*self.inv[None,right]
@@ -1275,6 +1300,42 @@ def signed_sqrt(x):
 
 def signed_log1p(x,scale):
     return _apply('signed_log1p',x,scale)
+
+
+def add_product(out, left, right, alpha=-1.0):
+    if alpha == 1.0:
+        return _matmul(left, right, out=out, alpha=1.0)
+    m, k = left.shape
+    n = right.shape[1]
+    if (out.dtype == float64 and out.device.capability >= 80
+            and m >= 16 and n >= 16 and k >= 16 and max(m, n) >= 256 and m * n * k >= 16_000_000):
+        # For large-k projections, INT8 Tensor Core packed_product + fused sub_ is faster than 1/64-FP64 dgemm.
+        return out.add_(_matmul(left, right), alpha=alpha)
+    return _matmul(left, right, out=out, alpha=alpha)
+
+
+def rate_views(blk, denom, c_link, max_val, w_ref=None, need_ms=True, need_oc=True):
+    dev = blk.device
+    n, g = blk.shape
+    rt = empty((n, g), float64, dev)
+    sq = empty((n, g), float64, dev)
+    lg = empty((n, g), float64, dev)
+    ms = empty((n, g), float64, dev) if need_ms else None
+    oc = empty((n, g), float64, dev) if need_oc else None
+    use_link = int(float(c_link) > 0.0 and float(max_val) > 0.0)
+    base = math.expm1(float(c_link)) if use_link else 1.0
+    use_w = int(w_ref is not None)
+    null_v = _View(0, 0, 0, 0, 0)
+    dev.launch(
+        'rate_views', _threads(n * g), (256, 1, 1),
+        rt._view(), sq._view(), lg._view(),
+        ms._view() if ms is not None else null_v,
+        oc._view() if oc is not None else null_v,
+        blk._view(), denom._view(),
+        w_ref._view() if w_ref is not None else null_v,
+        L(n), L(g), D(float(max_val)), D(float(c_link)), D(base), I(use_link), I(use_w),
+    )
+    return rt, sq, lg, ms, oc
 
 
 def sturm(d,e,dev,orders=None):

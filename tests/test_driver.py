@@ -332,3 +332,42 @@ def test_out_of_session_index_error_and_device_info(gpu):
         bad_idx = _cuda.as_tensor(np.array([99], dtype=np.int64), device=dev)
         with pytest.raises(IndexError):
             _ = x[bad_idx]
+
+
+def test_resolve_device_cuda_missing_driver_raises_clear_runtime_error(monkeypatch):
+    """Requesting device='cuda' without libcuda.so.1 must raise a clear RuntimeError, not raw OSError."""
+    from nomos._backend import resolve_device
+    from nomos import _driver
+    orig_lib = _driver._lib
+    orig_lib.cache_clear()
+    monkeypatch.setattr(_driver, "_devices", {})
+    try:
+        monkeypatch.setattr(_driver, "_lib", lambda name: (_ for _ in ()).throw(OSError("libcuda.so.1: cannot open shared object file")))
+        with pytest.raises(RuntimeError, match="no compatible NVIDIA driver"):
+            resolve_device("cuda")
+    finally:
+        orig_lib.cache_clear()
+
+
+def test_rate_views_tiny_scale_positive_link_matches_cpu(gpu):
+    import nomos
+
+    rng = np.random.default_rng(7)
+    n, g, t = 400, 80, 10
+    z = rng.standard_normal((n, g))
+    for u in range(4):
+        for j in range(t + u * 5, t + (u + 1) * 5):
+            z[:, j] = 0.70 * z[:, u] + np.sqrt(1.0 - 0.70**2) * z[:, j]
+    counts = rng.poisson(np.exp(np.clip(z + 0.5, -5.0, 5.0))).astype(np.float64)
+    rs = np.maximum(counts.sum(axis=1, keepdims=True), 1.0)
+    x_tiny = np.log1p(counts / rs * 1e4) * 1e-13
+    assert 0.0 < float(np.max(x_tiny)) < 1e-12
+    genes = [f"G{i}" for i in range(g)]
+    tfs = genes[:t]
+
+    res_cpu = nomos.Nomos(device="cpu").fit(x_tiny, tf_names=tfs, gene_names=genes, compute_fdr=True)
+    res_gpu = nomos.Nomos(device=gpu).fit(x_tiny, tf_names=tfs, gene_names=genes, compute_fdr=True)
+    max_dw = float(np.max(np.abs(res_cpu.weights - res_gpu.weights)))
+    flips = int(np.count_nonzero(res_cpu.selected != res_gpu.selected))
+    assert max_dw < 1e-4, f"tiny-scale positive-link CPU vs CUDA diverged: max_dw={max_dw}"
+    assert flips == 0, f"tiny-scale positive-link CPU vs CUDA call flips: {flips}"

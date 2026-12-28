@@ -40,7 +40,13 @@ def resolve_device(name):
         except (OSError, RuntimeError):
             return CPU
     from ._cuda import device
-    return device(label)
+    try:
+        return device(label)
+    except OSError as exc:
+        raise RuntimeError(
+            "CUDA was requested, but no compatible NVIDIA driver (libcuda.so.1) "
+            "was found; pass device='cpu' or device='auto'."
+        ) from exc
 
 
 def is_native_cuda(obj) -> bool:

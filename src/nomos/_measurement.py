@@ -1241,6 +1241,10 @@ def _build_hermite2_pleio_basis(
         )
         csr = torch.CenteredLogRates(packed, den_s)
         s1, s2 = csr.moments()
+        mu = s1 / float(n)
+        var = (s2 / float(n) - mu.square()).clamp_min(0.0)
+    elif log_product is not None and hasattr(log_product, "moments_and_gram"):
+        mu, var = log_product.moments_and_gram(device)
     else:
         s1 = torch.zeros(g, dtype=torch.float64, device=device)
         s2 = torch.zeros(g, dtype=torch.float64, device=device)
@@ -1252,8 +1256,8 @@ def _build_hermite2_pleio_basis(
             s1 += lgb.sum(dim=0, dtype=torch.float64)
             s2 += lgb.square().sum(dim=0, dtype=torch.float64)
             del pb, rtb, lgb
-    mu = s1 / float(n)
-    var = (s2 / float(n) - mu.square()).clamp_min(0.0)
+        mu = s1 / float(n)
+        var = (s2 / float(n) - mu.square()).clamp_min(0.0)
     act = var > 1e-12
     inv_std = torch.where(act, (var * float(n)).clamp_min(1e-24).rsqrt(), 0.0)
     if int(act[ntf_idx].sum().item()) < 16:
@@ -1613,10 +1617,20 @@ def _stream_unified_factors_and_fdr(
         return x.square().sum(dim=0, dtype=torch.float64)
 
     log_product = None
-    if need_fdr and is_native(device) and n >= g and not single_gram_vram and g <= 2048:
-        def log_blocks():
-            for i, j, _, y in _projection_tiles(rb):
-                yield slice(i, j), _dense(_signed_lg(y / denom_ir_all[i:j, None], g))
+    if need_fdr and is_native(device) and n >= g and not single_gram_vram and (g <= 2048 if device is CPU else True):
+        if is_native_cuda(device):
+            _den_ir_lg = denom_ir_all.to(dt_s)
+            def log_blocks():
+                for i in range(0, n, rb):
+                    j = min(n, i + rb)
+                    blk = x_view.gpu_chunk(i, j, device, dtype=dt_s)
+                    _, _, lg_b, _, _ = torch.rate_views(blk, _den_ir_lg[i:j], c_link, max_val, None, False, False)
+                    del blk
+                    yield slice(i, j), lg_b
+        else:
+            def log_blocks():
+                for i, j, _, y in _projection_tiles(rb):
+                    yield slice(i, j), _dense(_signed_lg(y / denom_ir_all[i:j, None], g))
         log_product = torch.LogGram(n, g, log_blocks)
     b_h2 = _build_hermite2_pleio_basis(x_view, denom_ir_all, c_link, max_val, tf_t, rb, device, log_product=log_product) if need_fdr else None
     if log_product is not None and log_product.gram is None:
@@ -1635,30 +1649,47 @@ def _stream_unified_factors_and_fdr(
     est_unr_s = (est.unit * est.root).to(dt_s)
     b_h2_s = (b_h2 if b_h2.device.type == 'cpu' else b_h2.to(dt_s)) if (kh2 > 0 and b_h2 is not None) else None
 
-    for i0, i1, blk, prof_b in _projection_tiles():
-        rt_b = prof_b / tot_safe_s[i0:i1, None]
-        sq_b = _signed_sqrt(rt_b)
-        lg_b = _signed_lg(rt_b, g)
-        oc_b = (blk != 0).to(dt_s)
+    native_cuda = is_native_cuda(device)
+    def _raw_tiles(row_limit=None):
+        if native_cuda:
+            for i in range(0, n, rb):
+                j = min(n, i + rb)
+                yield i, j, x_view.gpu_chunk(i, j, device, dtype=dt_s), None
+        else:
+            yield from _projection_tiles(row_limit)
+
+    for i0, i1, blk, prof_b in _raw_tiles():
+        if native_cuda:
+            rt_b, sq_b, lg_b, ms_b, oc_b = torch.rate_views(blk, tot_safe_s[i0:i1], c_link, max_val, None, True, w_det > 0.0)
+        else:
+            rt_b = prof_b / tot_safe_s[i0:i1, None]
+            sq_b = _signed_sqrt(rt_b)
+            lg_b = _signed_lg(rt_b, g)
+            ms_b = rt_b.abs()
+            oc_b = (blk != 0).to(dt_s)
 
         if single_p:
             _, bg, accs = p_blks[0]; bb = bg[i0:i1].to(dt_s)
-            accs[0].add_((bb.T @ sq_b).double()); accs[1].add_((bb.T @ lg_b).double()); accs[2].add_((bb.T @ rt_b.abs()).double())
+            accs[0].add_((bb.T @ sq_b).double()); accs[1].add_((bb.T @ lg_b).double()); accs[2].add_((bb.T @ ms_b).double())
             if w_det > 0.0: accs[3].add_((bb.T @ oc_b).double())
         else:
             for grp, bg, accs in p_blks:
                 m_in = (grp >= i0) & (grp < i1)
                 if bool(m_in.any()):
                     loc = grp[m_in] - i0; bb = bg[m_in].to(dt_s)
-                    accs[0].add_((bb.T @ sq_b[loc]).double()); accs[1].add_((bb.T @ lg_b[loc]).double()); accs[2].add_((bb.T @ rt_b[loc].abs()).double())
+                    accs[0].add_((bb.T @ sq_b[loc]).double()); accs[1].add_((bb.T @ lg_b[loc]).double()); accs[2].add_((bb.T @ ms_b[loc]).double())
                     if w_det > 0.0: accs[3].add_((bb.T @ oc_b[loc]).double())
+        del ms_b
 
         if need_fdr:
-            rt_ir = prof_b / den_ir_s[i0:i1, None]
-            sq_ir = _signed_sqrt(rt_ir)
-            lg_ir = _signed_lg(rt_ir, g)
-            ms_ir = rt_ir.abs() * w_ref_s[None, :]
-            oc_ir = oc_b * w_ref_s[None, :]
+            if native_cuda:
+                rt_ir, sq_ir, lg_ir, ms_ir, oc_ir = torch.rate_views(blk, den_ir_s[i0:i1], c_link, max_val, w_ref_s, True, w_det > 0.0)
+            else:
+                rt_ir = prof_b / den_ir_s[i0:i1, None]
+                sq_ir = _signed_sqrt(rt_ir)
+                lg_ir = _signed_lg(rt_ir, g)
+                ms_ir = rt_ir.abs() * w_ref_s[None, :]
+                oc_ir = oc_b * w_ref_s[None, :]
             if n_levels == 1:
                 riln_sum[0] += rt_ir.sum(dim=0, dtype=torch.float64)
                 riln_cnt[0] += float(i1 - i0)
@@ -1767,21 +1798,31 @@ def _stream_unified_factors_and_fdr(
     est_u_acc_s = est_u_acc.to(dt_s)
     diag_q_s = diag_q.to(dt_s)
 
-    for i0, i1, blk, prof_b in _projection_tiles(rb):
-        rt_b = prof_b / tot_safe_s[i0:i1, None]
-        sq_b = _signed_sqrt(rt_b)
-        lg_b = _signed_lg(rt_b, g)
-        oc_b = (blk != 0).to(dt_s)
+    for i0, i1, blk, prof_b in _raw_tiles(rb):
+        if native_cuda:
+            rt_b, sq_b, lg_b, ms_b, oc_b = torch.rate_views(blk, tot_safe_s[i0:i1], c_link, max_val, None, True, w_det > 0.0)
+        else:
+            rt_b = prof_b / tot_safe_s[i0:i1, None]
+            sq_b = _signed_sqrt(rt_b)
+            lg_b = _signed_lg(rt_b, g)
+            ms_b = rt_b.abs()
+            oc_b = (blk != 0).to(dt_s)
 
         nrm_sq_in += _norm_sq(sq_b); nrm_lg_in += _norm_sq(lg_b)
         if depth is not None:
-            rsq, rlg, rms_b, roc_b = depth.project(i0, (sq_b, lg_b, rt_b.abs(), oc_b))
+            rsq, rlg, rms_b, roc_b = depth.project(i0, (sq_b, lg_b, ms_b, oc_b))
         elif single_p:
             _, bg_s, accs_s = p_blks_s[0]; bb = bg_s[i0:i1]
-            rsq = sq_b.sub_(bb @ accs_s[0])
-            rlg = lg_b.sub_(bb @ accs_s[1])
-            rms_b = rt_b.abs().sub_(bb @ accs_s[2])
-            roc_b = oc_b.sub_(bb @ accs_s[3]).mul_(w_det) if w_det > 0.0 else torch.zeros_like(rms_b)
+            if native_cuda:
+                rsq = torch.add_product(sq_b, bb, accs_s[0], alpha=-1.0)
+                rlg = torch.add_product(lg_b, bb, accs_s[1], alpha=-1.0)
+                rms_b = torch.add_product(ms_b, bb, accs_s[2], alpha=-1.0)
+                roc_b = torch.add_product(oc_b, bb, accs_s[3], alpha=-1.0).mul_(w_det) if w_det > 0.0 else torch.zeros_like(rms_b)
+            else:
+                rsq = sq_b.sub_(bb @ accs_s[0])
+                rlg = lg_b.sub_(bb @ accs_s[1])
+                rms_b = ms_b.sub_(bb @ accs_s[2])
+                roc_b = oc_b.sub_(bb @ accs_s[3]).mul_(w_det) if w_det > 0.0 else torch.zeros_like(rms_b)
         else:
             rsq = _dense(sq_b).clone(); rlg = _dense(lg_b).clone(); rms_b = _dense(rt_b.abs())
             roc_b = _dense(w_det * oc_b) if w_det > 0.0 else torch.zeros_like(rms_b)
@@ -1905,12 +1946,15 @@ def _stream_unified_factors_and_fdr(
         riln_mean_s = riln_mean.to(dt_s)
         h2_pack_s = ((h2_pack[0] if h2_pack[0].device.type == 'cpu' else h2_pack[0].to(dt_s)), h2_pack[1].to(dt_s), h2_pack[2].to(dt_s), h2_pack[3].to(dt_s)) if h2_pack is not None else None
 
-        for i0, i1, blk, prof_b in _projection_tiles(rb):
-            rt_ir = prof_b / den_ir_s[i0:i1, None]
-            sq_ir = _signed_sqrt(rt_ir)
-            lg_ir = _signed_lg(rt_ir, g)
-            ms_ir = rt_ir.abs() * w_ref_s[None, :]
-            oc_ir = (blk != 0).to(dt_s) * w_ref_s[None, :]
+        for i0, i1, blk, prof_b in _raw_tiles(rb):
+            if native_cuda:
+                rt_ir, sq_ir, lg_ir, ms_ir, oc_ir = torch.rate_views(blk, den_ir_s[i0:i1], c_link, max_val, w_ref_s, True, w_det > 0.0)
+            else:
+                rt_ir = prof_b / den_ir_s[i0:i1, None]
+                sq_ir = _signed_sqrt(rt_ir)
+                lg_ir = _signed_lg(rt_ir, g)
+                ms_ir = rt_ir.abs() * w_ref_s[None, :]
+                oc_ir = (blk != 0).to(dt_s) * w_ref_s[None, :]
 
             ni_sq_in += _norm_sq(sq_ir); ni_ln_in += _norm_sq(rt_ir); ni_lg_in += _norm_sq(lg_ir)
             riln = (rt_ir - riln_mean_s[0]) if n_levels == 1 else (rt_ir - riln_mean_s[code_t[i0:i1]])
@@ -1918,10 +1962,16 @@ def _stream_unified_factors_and_fdr(
                 risq, rilg, rims, rioc = depth_i.project(i0, (sq_ir, lg_ir, ms_ir, oc_ir))
             elif single_pi:
                 _, bgi_s, acci_s = pi_blks_s[0]; bbi = bgi_s[i0:i1]
-                risq = sq_ir.sub_(bbi @ acci_s[0])
-                rilg = lg_ir.sub_(bbi @ acci_s[1])
-                rims = ms_ir.sub_(bbi @ acci_s[2])
-                rioc = oc_ir.sub_(bbi @ acci_s[3]).mul_(w_det) if w_det > 0.0 else torch.zeros_like(rims)
+                if native_cuda:
+                    risq = torch.add_product(sq_ir, bbi, acci_s[0], alpha=-1.0)
+                    rilg = torch.add_product(lg_ir, bbi, acci_s[1], alpha=-1.0)
+                    rims = torch.add_product(ms_ir, bbi, acci_s[2], alpha=-1.0)
+                    rioc = torch.add_product(oc_ir, bbi, acci_s[3], alpha=-1.0).mul_(w_det) if w_det > 0.0 else torch.zeros_like(rims)
+                else:
+                    risq = sq_ir.sub_(bbi @ acci_s[0])
+                    rilg = lg_ir.sub_(bbi @ acci_s[1])
+                    rims = ms_ir.sub_(bbi @ acci_s[2])
+                    rioc = oc_ir.sub_(bbi @ acci_s[3]).mul_(w_det) if w_det > 0.0 else torch.zeros_like(rims)
             else:
                 risq = _dense(sq_ir).clone(); rilg = _dense(lg_ir).clone(); rims = _dense(ms_ir).clone()
                 rioc = _dense(w_det * oc_ir) if w_det > 0.0 else torch.zeros_like(rims)
@@ -1939,6 +1989,10 @@ def _stream_unified_factors_and_fdr(
                 if device is CPU:
                     for value, coef in zip((risq, riln, rilg), h2_pack_s[1:]):
                         torch.add_product(value, bh, coef, alpha=-1.)
+                elif native_cuda:
+                    torch.add_product(risq, bh, h2_pack_s[1], alpha=-1.0)
+                    torch.add_product(riln, bh, h2_pack_s[2], alpha=-1.0)
+                    torch.add_product(rilg, bh, h2_pack_s[3], alpha=-1.0)
                 else:
                     risq.sub_(bh @ h2_pack_s[1])
                     riln.sub_(bh @ h2_pack_s[2])
@@ -2054,6 +2108,13 @@ def _stream_unified_factors_and_fdr(
     return ("primal_gram", gram_sq_cpu), ("primal_gram", gram_lg_cpu), profile_sub.cpu(), e, scale, dim, float(c_link), float(max_val), fdr_bundle
 
 
+def _dual_fits_vram(device, n_mats: int, rows: int, cols: int) -> bool:
+    if not is_native_cuda(device):
+        return False
+    free_b, _ = device.info()
+    return (int(n_mats) * int(rows) * int(cols) * 8) <= int(free_b * 0.35)
+
+
 def _dual_exact_factors_and_fdr(
     x_view: _ActiveColumnView,
     total: torch.Tensor,
@@ -2086,7 +2147,8 @@ def _dual_exact_factors_and_fdr(
     torch = ops_for(device)
     n, g = x_view.shape
     dt_z = work_dtype(torch) if (n * g) > 15_000_000 else torch.float64
-    store_dev = torch.device("cpu") if (n * g) > 15_000_000 else device
+    keep_gpu = _dual_fits_vram(device, 2, n + 2, g)
+    store_dev = device if keep_gpu else (torch.device("cpu") if (n * g) > 15_000_000 else device)
     m_sq = torch.empty((n + 2, g), dtype=dt_z, device=store_dev)
     m_lg = torch.empty((n + 2, g), dtype=dt_z, device=store_dev)
     nrm_sq_in = torch.zeros(g, dtype=torch.float64, device=device); nrm_sq_raw = torch.zeros(g, dtype=torch.float64, device=device)
@@ -2166,7 +2228,7 @@ def _dual_exact_factors_and_fdr(
     dim = max(1, n - proj.rank + int(comp_sq.shape[0]))
 
     fdr_bundle = None
-    if n * g > 12_000_000:
+    if n * g > 12_000_000 and not keep_gpu:
         z_sq = z_sq.cpu()
         z_lg = z_lg.cpu()
         if device.type == "cuda":
@@ -2269,7 +2331,8 @@ def _dual_exact_factors_and_fdr(
         if lazy_fdr:
             def _build_dual_chan(kind_ch: str, gd_ch: torch.Tensor, inv_ch: torch.Tensor, cp_ch: torch.Tensor):
                 def _fn():
-                    z_ch = torch.empty((n + ki_c, g), dtype=dt_z, device="cpu")
+                    ch_dev = device if _dual_fits_vram(device, 1, n + ki_c, g) else "cpu"
+                    z_ch = torch.empty((n + ki_c, g), dtype=dt_z, device=ch_dev)
                     for s0 in range(0, n, rb):
                         s1 = min(n, s0 + rb)
                         pb = apply_exposure_link(x_view.gpu_chunk_f64(s0, s1, device), c_link, max_val)
@@ -2299,10 +2362,10 @@ def _dual_exact_factors_and_fdr(
                             bh_d = h2_pack[0][s0:s1].to(device=device, dtype=torch.float64) if h2_pack[0].device.type == "cpu" else h2_pack[0][s0:s1]
                             rc = rc - bh_d @ h2_pack[h2_idx]
                         rc.mul_(gd_ch[None, :]).mul_(inv_ch[None, :])
-                        z_ch[s0:s1] = rc.to(device="cpu", dtype=dt_z)
+                        z_ch[s0:s1] = rc.to(device=ch_dev, dtype=dt_z)
                         del pb, rtb, raw_c, rc
                     if ki_c > 0:
-                        z_ch[n : n + ki_c] = (cp_ch * inv_ch[None, :]).to(device="cpu", dtype=dt_z)
+                        z_ch[n : n + ki_c] = (cp_ch * inv_ch[None, :]).to(device=ch_dev, dtype=dt_z)
                     return z_ch
                 return _fn
 

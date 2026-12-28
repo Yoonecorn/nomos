@@ -225,9 +225,9 @@ def _unified_whitened_pearl_channel(
         c_tg = obj_cpu[tf_c, :].to(device=device, dtype=torch.float64)
         d_all = torch.diagonal(obj_cpu).to(device=device, dtype=torch.float64)
         z_dev = None
-    elif obj_cpu.device.type == "cpu" and obj_cpu.numel() > 15_000_000:
+    elif obj_cpu.numel() > 15_000_000:
         z_dev = None
-        tf_c = tf_t.cpu()
+        tf_c = tf_t.cpu() if obj_cpu.device.type == "cpu" else tf_t
         ztf_f = obj_cpu[:, tf_c].to(device=device, dtype=work_dtype(torch))
         g_tt = (ztf_f.T @ ztf_f).double()
         c_tg = torch.zeros((int(tf_t.numel()), g), dtype=torch.float64, device=device)
@@ -274,7 +274,7 @@ def _unified_whitened_pearl_channel(
             tau2 = float(tau_s_t.item()) ** 2
         elif z_dev is None:
             m_dual = int(obj_cpu.shape[0])
-            ntf_c = ntf_idx.cpu()
+            ntf_c = ntf_idx.cpu() if obj_cpu.device.type == "cpu" else ntf_idx
             kd = torch.zeros((m_dual, m_dual), dtype=torch.float64, device=device)
             for j0 in range(0, gn, 4096):
                 j1 = min(gn, j0 + 4096)
