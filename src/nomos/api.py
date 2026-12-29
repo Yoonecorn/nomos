@@ -160,13 +160,17 @@ def _apply_prior_sign_safe(
     if w_rms <= 1e-12 or p_rms <= 1e-12:
         # Never fabricate edges from all-zero expression data!
         return weights
-    if float(np.min(prior_arr)) >= 0.0:
+    sign_m = (valid_m & mask_arr) if mask_arr is not None else valid_m
+    p_sign_v = prior_arr[sign_m]
+    if p_sign_v.size == 0 or float(np.min(p_sign_v)) >= 0.0:
         # Unsigned non-negative chromatin/ATAC/motif binding prior: multiplicative magnitude boost preserving inferred sign!
         boost = 1.0 + (prior_arr / p_rms)
         out = weights * boost
     else:
-        # Explicitly signed prior: combine where concordant or reweight cleanly
-        out = weights + (w_rms / p_rms) * prior_arr
+        # Explicitly signed prior: normalize by nonzero prior scale (never dividing by sparsity) so sparse priors never fabricate large null edges!
+        p_nz = p_v[p_v != 0.0]
+        p_nz_rms = float(np.sqrt(np.mean(p_nz * p_nz))) if p_nz.size > 0 else p_rms
+        out = weights + (w_rms / max(p_nz_rms, 1e-12)) * prior_arr
     if mask_arr is not None:
         out = np.where(mask_arr, out, 0.0)
     out[np.arange(len(tf_idx)), tf_idx] = 0.0
@@ -516,9 +520,10 @@ class Nomos:
         included = np.zeros((T, G), dtype=bool)
         included[np.ix_(tf_act_rows, active_idx)] = True
         included[np.arange(T), tf_idx] = False
-        eligible = included
+        eligible = included.copy()
         if mask_arr is not None:
             included = eligible & mask_arr
+        obs_included = included.copy()
         reference = feedback = None
 
         c_link, max_val, dim = 0.0, 0.0, max(1, n_obs - 1)
@@ -535,6 +540,7 @@ class Nomos:
             tf_act_t = torch.as_tensor(tf_act_cols, dtype=torch.long, device=dev)
             w_act, beta_act, diag_resp = infer_unified_grn(
                 z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, n_obs, tf_act_t,
+                x_view=x_act_view, batch_ids=batch_obs,
             )
             if mask_act is not None and (prior_arr is not None or pert_arr is not None):
                 complete = g_act == G and len(tf_act_rows) == T
@@ -691,17 +697,43 @@ class Nomos:
                     w_ref_rms = max(float(np.sqrt(np.mean(w_inc * w_inc))) if w_inc.size > 0 else 1.0, 1.0)
                     measured_pert_rows = np.zeros(T, dtype=bool)
 
+                    act_all_mask = np.zeros(G, dtype=bool)
+                    act_all_mask[act_all] = True
+                    eff_sq_sum = 0.0
+                    eff_sq_cnt = 0
+                    pert_trt_cache = {}
                     for loc_k, r_i in enumerate(tf_r_all):
                         trt_rows = np.where((pert_arr == t_names[r_i]) & ~control)[0]
+                        pert_trt_cache[loc_k] = trt_rows
                         if len(trt_rows) > 0 and avail_act[loc_k]:
+                            p_elig = act_all_mask.copy()
+                            p_elig[tf_idx[r_i]] = False
+                            eligible[r_i] |= p_elig
+                            p_inc = (p_elig & mask_arr[r_i]) if mask_arr is not None else p_elig
+                            included[r_i] |= p_inc
                             if rel_pert_act[loc_k] > 0:
                                 eff_full = np.zeros(G, dtype=np.float64)
                                 eff_full[act_all] = obs_eff_act[loc_k]
-                                row_m = eligible[r_i]
-                                eff_rms = float(np.sqrt(np.mean(eff_full[row_m] ** 2))) if np.any(row_m) else 0.0
-                                if eff_rms > 1e-12:
-                                    scaled_eff = eff_full * ((w_ref_rms / eff_rms) * (1.0 + rel_pert_act[loc_k]))
-                                    weights[r_i] = (1.0 - rel_pert_act[loc_k]) * weights[r_i] + rel_pert_act[loc_k] * scaled_eff
+                                vals_p = eff_full[eligible[r_i]]
+                                eff_sq_sum += float(np.dot(vals_p, vals_p))
+                                eff_sq_cnt += int(vals_p.size)
+                    eff_global_rms = math.sqrt(eff_sq_sum / max(eff_sq_cnt, 1)) if eff_sq_cnt > 0 else 0.0
+                    eff_scale_den = max(eff_global_rms, 1.0 / math.sqrt(max(n_obs, 1)))
+
+                    for loc_k, r_i in enumerate(tf_r_all):
+                        trt_rows = pert_trt_cache[loc_k]
+                        if len(trt_rows) > 0 and avail_act[loc_k]:
+                            if rel_pert_act[loc_k] > 0 and eff_global_rms > 1e-12:
+                                eff_full = np.zeros(G, dtype=np.float64)
+                                eff_full[act_all] = obs_eff_act[loc_k]
+                                eff_full[tf_idx[r_i]] = 0.0
+                                scaled_eff = eff_full * ((w_ref_rms / eff_scale_den) * (1.0 + rel_pert_act[loc_k]))
+                                has_obs_row = obs_included[r_i]
+                                weights[r_i] = np.where(
+                                    has_obs_row,
+                                    (1.0 - rel_pert_act[loc_k]) * weights[r_i] + rel_pert_act[loc_k] * scaled_eff,
+                                    rel_pert_act[loc_k] * scaled_eff,
+                                )
 
                             src_c = int(tf_idx[r_i])
                             bt_b_ids = batch_ids[trt_rows]
@@ -747,7 +779,7 @@ class Nomos:
                             if compute_fdr and e_vals is not None:
                                 ep_row = np.zeros(G, dtype=np.float64)
                                 ep_row[act_all] = e_pert_act[loc_k]
-                                e_vals[r_i] = 0.5 * (e_vals[r_i] + ep_row)
+                                e_vals[r_i] = np.where(obs_included[r_i], 0.5 * (e_vals[r_i] + ep_row), ep_row)
 
                     if np.any(measured_pert_rows) and T > 1:
                         m_idx = np.where(measured_pert_rows)[0]
@@ -831,7 +863,22 @@ class Nomos:
                             _condition_support(wg_act, bg_act, zg_sq, scg, tg, ng, mg_act)
                             del bg_act
                             wg_full[np.ix_(tfr_g, act_g)] = wg_act
-                            cent_full[act_g] = pg_sub.mean(dim=0).cpu().numpy()
+                    # Compute group centroid in exposure-normalized closed log-rate space (library-size & positive-scale invariant!)
+                    if ng >= 4 and len(active_idx) > 0:
+                        vg_cent = _ActiveColumnView(Xg_sub, active_idx)
+                        c_sum_g = np.zeros(len(active_idx), dtype=np.float64)
+                        g_act_len = float(len(active_idx))
+                        rb_c = max(256, int(self.chunk_size))
+                        for i0_c in range(0, ng, rb_c):
+                            i1_c = min(ng, i0_c + rb_c)
+                            blk_c = vg_cent.gpu_chunk_f64(i0_c, i1_c, dev)
+                            pr_c = apply_exposure_link(blk_c, c_link, max_val)
+                            tot_c = pr_c.abs().sum(dim=1, keepdim=True)
+                            rt_c = pr_c / torch.where(tot_c > 0, tot_c, 1.0)
+                            lg_c = rt_c.sign() * torch.log1p(g_act_len * rt_c.abs())
+                            c_sum_g += lg_c.sum(dim=0).cpu().numpy()
+                            del blk_c, pr_c, tot_c, rt_c, lg_c
+                        cent_full[active_idx] = c_sum_g / float(ng)
                     wg_full = _apply_prior_sign_safe(wg_full, prior_arr, mask_arr, tf_idx, state_ref)
                     state_weights.append(wg_full.astype(np.float32))
                     centroids_list.append(cent_full)
@@ -914,7 +961,12 @@ class Nomos:
         import pandas as pd
         if self.result_ is None:
             raise RuntimeError("Call fit() before simulate_perturbation().")
-        W_override = self.result_.cell_state_regulons(state).to_numpy(dtype=np.float64) if state is not None else None
+        is_global_state = (
+            state is None
+            or (isinstance(state, str) and state == "global" and (not self.result_.state_names or "global" not in self.result_.state_names or self.result_.state_names == ["global"]))
+            or (isinstance(state, int) and state == 0 and self.result_.state_names == ["global"])
+        )
+        W_override = None if is_global_state else self.result_.cell_state_regulons(state).to_numpy(dtype=np.float64)
         A_cols, A_tt = self._prep_propagator(W_override=W_override)
         G, T = A_cols.shape
         tf_idx = self._tf_indices_
@@ -1040,18 +1092,22 @@ class Nomos:
         torch = ops_for(dev)
         act_idx = getattr(self, "_active_idx_", np.arange(int(X.shape[1]), dtype=np.int64))
         cents = self._state_centroids_[:, act_idx]
-        c_nrm = cents / np.maximum(np.linalg.norm(cents, axis=1, keepdims=True), 1e-12)
-        c_t = torch.as_tensor(c_nrm.T, dtype=torch.float64, device=dev)
+        c_t = torch.as_tensor(cents.T, dtype=torch.float64, device=dev)
+        c_half_sq = torch.as_tensor(0.5 * np.sum(cents * cents, axis=1), dtype=torch.float64, device=dev)
         q_view = _ActiveColumnView(X, act_idx)
         labels = []
+        g_act_len = float(len(act_idx))
         rb = max(256, int(self.chunk_size))
         for i0 in range(0, n_q, rb):
             i1 = min(n_q, i0 + rb)
             blk = q_view.gpu_chunk_f64(i0, i1, dev)
             prof = apply_exposure_link(blk, self._c_link_, self._max_val_)
-            best = torch.argmax(prof @ c_t, dim=1).cpu().numpy()
+            tot = prof.abs().sum(dim=1, keepdim=True)
+            rt = prof / torch.where(tot > 0, tot, 1.0)
+            lg_p = rt.sign() * torch.log1p(g_act_len * rt.abs())
+            best = torch.argmax(lg_p @ c_t - c_half_sq[None, :], dim=1).cpu().numpy()
             labels.extend(names[int(k)] for k in best)
-            del blk, prof
+            del blk, prof, tot, rt, lg_p
         return pd.Series(labels, index=obs_names, name="nomos_state")
 
 

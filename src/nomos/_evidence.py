@@ -593,7 +593,7 @@ _HOEFFDING_THETAS = np.array(
 _HOEFFDING_EXP_THETAS = np.exp(_HOEFFDING_THETAS)
 
 
-def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray, col_weights: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
     """Pooled, permutation-invariant 4-channel SNR-fused depth proxy for signed matrices.
 
     Combines (A) column tied-floor cloglog detection, (B) inverse-variance weighted column-centered
@@ -608,12 +608,18 @@ def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndar
     all_l = np.concatenate((pa_loo, pz_loo), axis=0)
     ntot = int(all_l.shape[0])
 
-    # Channel A: pooled tied-floor complementary log-log detection
+    cw = np.ones(all_l.shape[1], dtype=np.float64) if col_weights is None else np.clip(np.asarray(col_weights, dtype=np.float64), 0.0, 1.0)
+    cw_sum = float(cw.sum())
+    if cw_sum <= 1e-12:
+        cw = np.ones(all_l.shape[1], dtype=np.float64)
+        cw_sum = float(cw.sum())
+
+    # Channel A: pooled tied-floor complementary log-log detection (continuous invariant-gene weighting)
     c_min = all_l.min(axis=0)
     c_span = np.maximum(all_l.max(axis=0) - c_min, 1e-12)
     at_min = all_l <= (c_min[None, :] + 1e-3 * c_span[None, :])
     f_min = at_min.mean(axis=0)
-    w_floor_j = (f_min * f_min) / (f_min * f_min + 0.01 * 0.01)
+    w_floor_j = ((f_min * f_min) / (f_min * f_min + 0.01 * 0.01)) * cw
     above_floor = (~at_min).astype(np.float64)
     w_fl_sum = float(w_floor_j.sum())
     snr_fl = 0.0
@@ -631,12 +637,13 @@ def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndar
     r_min = all_l.min(axis=1, keepdims=True)
     r_span = np.maximum(all_l.max(axis=1, keepdims=True) - r_min, 1e-12)
     at_rmin = all_l <= (r_min + 1e-3 * r_span)
-    f_rmin = at_rmin.mean(axis=1)
+    f_rmin = (at_rmin @ cw) / max(cw_sum, 1e-12)
     p_rm = at_rmin.mean(axis=0)
     w_rfloor_j = (p_rm * p_rm) / (p_rm * p_rm + 0.01 * 0.01)
 
     # Channel B: inverse-variance weighted column-centered log(-X) on non-floor negatives
-    w_nonfl = (1.0 - w_floor_j) * (1.0 - w_rfloor_j)
+    w_floor_raw = (f_min * f_min) / (f_min * f_min + 0.01 * 0.01)
+    w_nonfl = (1.0 - w_floor_raw) * (1.0 - w_rfloor_j) * cw
     neg_m = all_l < 0.0
     n_neg_j = neg_m.sum(axis=0)
     ok_j = (n_neg_j >= 2) & (w_nonfl > 1e-4)
@@ -666,9 +673,18 @@ def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndar
     a_med = np.zeros(ntot, dtype=np.float64)
     if np.any(ok_c):
         z_l = (all_l[:, ok_c] - c_mu[None, ok_c]) / c_sd[None, ok_c]
-        r_med = np.median(z_l, axis=1)
-        m_c = int(ok_c.sum())
-        null_var_med = (math.pi / 2.0) / max(float(m_c), 1.0)
+        cw_ok = cw[ok_c]
+        cw_ok_sum = float(cw_ok.sum())
+        if col_weights is None or cw_ok_sum <= 1e-12:
+            r_med = np.median(z_l, axis=1)
+            m_eff = float(int(ok_c.sum()))
+        else:
+            ord_z = np.argsort(z_l, axis=1)
+            w_cdf = np.cumsum(cw_ok[ord_z], axis=1) / cw_ok_sum
+            med_pos = np.argmax(w_cdf >= 0.5, axis=1)
+            r_med = z_l[np.arange(ntot), ord_z[np.arange(ntot), med_pos]]
+            m_eff = (cw_ok_sum * cw_ok_sum) / max(float(np.dot(cw_ok, cw_ok)), 1e-12)
+        null_var_med = (math.pi / 2.0) / max(m_eff, 1.0)
         var_rm = float(np.var(r_med))
         snr_med = max(var_rm / null_var_med - 1.0, 0.0)
         if snr_med > 1e-6:
@@ -676,7 +692,7 @@ def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndar
             a_med = (r_med - float(r_med.mean())) * (0.35 / sd_m)
 
     # Channel D: row-minimum tie-fraction cloglog with exact per-gene Poisson-binomial null variance
-    var_bin_rm = float(np.sum(p_rm * (1.0 - p_rm))) / max(float(all_l.shape[1] ** 2), 1.0)
+    var_bin_rm = float(np.sum((cw * cw) * p_rm * (1.0 - p_rm))) / max(cw_sum * cw_sum, 1.0)
     snr_rm = max(float(np.var(f_rmin)) / max(var_bin_rm, 1e-12) - 1.0, 0.0)
     a_rm = np.zeros(ntot, dtype=np.float64)
     if snr_rm > 1e-6:
@@ -1263,13 +1279,38 @@ def _randomized_response(profile, strata, control, condition, tf, names, alpha, 
                         den_z = np.asarray(pz_sub_d @ w_inv, dtype=np.float64)
                     inv_da = 1.0 / np.where(den_a > 0.0, den_a, np.maximum(tot_loo_a, 1e-12))
                     inv_dz = 1.0 / np.where(den_z > 0.0, den_z, np.maximum(tot_loo_z, 1e-12))
+                    if is_sp:
+                        if pa_pos_bin is not None and prof_nc_pos_bin is not None:
+                            det_inv_a = np.asarray(pa_pos_bin @ w_inv, dtype=np.float64).ravel()
+                            det_inv_z = np.asarray(prof_nc_pos_bin[nc_s0:nc_s1] @ w_inv, dtype=np.float64).ravel()
+                        else:
+                            pa_bin_tmp = sparse.csr_matrix(
+                                ((pa_csr.data > 0.0).astype(np.float64), pa_csr.indices, pa_csr.indptr),
+                                shape=pa_csr.shape,
+                            )
+                            pz_bin_tmp = sparse.csr_matrix(
+                                ((pz_csr.data > 0.0).astype(np.float64), pz_csr.indices, pz_csr.indptr),
+                                shape=pz_csr.shape,
+                            )
+                            det_inv_a = np.asarray(pa_bin_tmp @ w_inv, dtype=np.float64).ravel()
+                            det_inv_z = np.asarray(pz_bin_tmp @ w_inv, dtype=np.float64).ravel()
+                    elif pa_gpu is not None:
+                        det_inv_a = ((pa_gpu > 0).double() @ torch.as_tensor(w_inv, dtype=torch.float64, device=device)).cpu().numpy()
+                        det_inv_z = ((pz_gpu > 0).double() @ torch.as_tensor(w_inv, dtype=torch.float64, device=device)).cpu().numpy()
+                    else:
+                        det_inv_a = np.asarray((pa_dense > 0.0) @ w_inv, dtype=np.float64)
+                        det_inv_z = np.asarray((pz_sub_d > 0.0) @ w_inv, dtype=np.float64)
+                    g_inv_eff = max(float(w_inv.sum()), 1.0)
                 else:
                     inv_da, inv_dz = inv_la, inv_lz
 
                 det_inc_a = det_inc[a_rows]
                 det_loo_a = np.maximum(det_inc_a - (pa_src > 0.0).astype(np.float64), 0.0)
                 det_loo_z = np.maximum(det_inc[z_rows] - (pz_src > 0.0).astype(np.float64), 0.0)
-                log_la, log_lz = _continuous_depth_score(tot_loo_a, tot_loo_z, det_loo_a, det_loo_z, tot_a, det_inc_a, g)
+                if has_inv:
+                    log_la, log_lz = _continuous_depth_score(den_a, den_z, det_inv_a, det_inv_z, tot_a, det_inv_a, g_inv_eff)
+                else:
+                    log_la, log_lz = _continuous_depth_score(tot_loo_a, tot_loo_z, det_loo_a, det_loo_z, tot_a, det_inc_a, g)
                 bin_a, bin_z, n_bins, na_s, nz_s = _build_depth_strata(log_la, log_lz)
                 pos_inc_a_all = tot_a > 0.0
                 pos_inc_z_all = tot_z > 0.0
@@ -1360,6 +1401,9 @@ def _randomized_response(profile, strata, control, condition, tf, names, alpha, 
                     w_inv[both_pos] = 1.0 / (1.0 + (u_lfc * u_lfc) ** 2)
                     den_a = pa @ w_inv
                     den_z = pz @ w_inv
+                    det_inv_a = (pa > 0.0) @ w_inv
+                    det_inv_z = (pz > 0.0) @ w_inv
+                    g_inv_eff = max(float(w_inv.sum()), 1.0)
                     inv_da = 1.0 / np.where(den_a > 0.0, den_a, np.maximum(tot_loo_a, 1e-12))
                     inv_dz = 1.0 / np.where(den_z > 0.0, den_z, np.maximum(tot_loo_z, 1e-12))
                 else:
@@ -1368,7 +1412,10 @@ def _randomized_response(profile, strata, control, condition, tf, names, alpha, 
                 det_inc_a = det_inc[a_rows]
                 det_loo_a = np.maximum(det_inc_a - (pa[:, src_i] > 0.0).astype(np.float64), 0.0)
                 det_loo_z = np.maximum(det_inc[z_rows] - (pz[:, src_i] > 0.0).astype(np.float64), 0.0)
-                log_la, log_lz = _continuous_depth_score(tot_loo_a, tot_loo_z, det_loo_a, det_loo_z, tot_a, det_inc_a, g)
+                if has_inv:
+                    log_la, log_lz = _continuous_depth_score(den_a, den_z, det_inv_a, det_inv_z, tot_a, det_inv_a, g_inv_eff)
+                else:
+                    log_la, log_lz = _continuous_depth_score(tot_loo_a, tot_loo_z, det_loo_a, det_loo_z, tot_a, det_inc_a, g)
                 bin_a, bin_z, n_bins, na_s, nz_s = _build_depth_strata(log_la, log_lz)
                 pos_inc_a_all = tot_a > 0.0
                 pos_inc_z_all = tot_z > 0.0
@@ -1396,7 +1443,17 @@ def _randomized_response(profile, strata, control, condition, tf, names, alpha, 
                 tot_loo_z = np.maximum(tot_z - np.maximum(pz[:, src_i], 0.0), 0.0)
                 pa_loo = np.delete(pa, src_i, axis=1)
                 pz_loo = np.delete(pz, src_i, axis=1)
-                log_la, log_lz = _signed_depth_score(pa_loo, pz_loo)
+                if pa_loo.shape[1] >= 3:
+                    d_s = pz_loo.mean(axis=0) - pa_loo.mean(axis=0)
+                    sd_s = np.sqrt(np.maximum(pa_loo.var(axis=0) / float(na) + pz_loo.var(axis=0) / float(nz), 1e-12))
+                    z_s = d_s / sd_s
+                    med_zs = float(np.median(z_s))
+                    mad_zs = max(float((1.0 / float(ndtri(0.75))) * np.median(np.abs(z_s - med_zs))), 1.0)
+                    u_zs = (z_s - med_zs) / mad_zs
+                    w_inv_s = 1.0 / (1.0 + (u_zs * u_zs) ** 2)
+                    log_la, log_lz = _signed_depth_score(pa_loo, pz_loo, col_weights=w_inv_s)
+                else:
+                    log_la, log_lz = _signed_depth_score(pa_loo, pz_loo)
                 bin_a, bin_z, n_bins, na_s, nz_s = _build_depth_strata(log_la, log_lz)
                 u_in = pa if compute_fdr else pa[:, src_i : src_i + 1]
                 v_in = pz if compute_fdr else pz[:, src_i : src_i + 1]

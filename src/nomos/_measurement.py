@@ -596,8 +596,6 @@ def _fit_exposure_link(
     """Fit global exposure link curvature c_link >= 0 on symmetric tie-averaged strata."""
     torch = ops_for(device)
     n, g = x_view.shape
-    if device is not CPU and work_dtype(torch)==torch.float64:
-        return _fit_exposure_link(x_view,max_val,sym_keys,CPU)
     if n == 0 or g == 0 or max_val <= 0.0:
         return 0.0
 
@@ -633,49 +631,86 @@ def _fit_exposure_link(
                 m_loc = grp_id == ug
                 pick[m_loc] = blk_sorted[lin_idx[m_loc] - a0]
 
-    cand_list = [np.linspace(0.0, 0.975, 79)]
-    if max_val <= 39.0:
-        f_analytic = max_val / (1.0 + max_val)
-        cand_list.append(np.array([f_analytic * 0.995, f_analytic, min(0.975, f_analytic * 1.005)]))
-    grid = np.unique(np.clip(np.concatenate(cand_list), 0.0, 0.975))
+    grid = np.linspace(0.0, 0.975, 25)
 
     if device is CPU:
-        def source(i, j):
-            return x_view.slice_dense(i, j) if pick is None else x_view.gather_dense(pick[i:j])
+        n_chk = n if pick is None else len(pick)
+        u_rows = np.empty((n_chk, g), dtype=np.float64)
+        for c0 in range(0, n_chk, 256):
+            c1 = min(n_chk, c0 + 256)
+            blk_c = x_view.slice_dense(c0, c1) if pick is None else x_view.gather_dense(pick[c0:c1])
+            u_rows[c0:c1] = np.sort(np.clip(np.abs(blk_c) / max_val, 0.0, 1.0), axis=1)
 
-        masses = torch.exposure_masses(n if pick is None else len(pick), g, source, max_val, grid[-1]/(1.-grid[-1]))
+        def _cv2_and_h(f: float) -> Tuple[float, float]:
+            if f <= 0.0:
+                y = u_rows
+            else:
+                c = f / (1.0 - f)
+                if c < 20.0:
+                    y = np.expm1(c * u_rows) * (1.0 / math.expm1(c))
+                else:
+                    e_neg = math.exp(-c)
+                    y = (np.exp(c * (u_rows - 1.0)) - e_neg) * (1.0 / (1.0 - e_neg))
+            s1 = y.sum(axis=1)
+            s2 = np.square(y).sum(axis=1)
+            s1_ord = np.sort(s1)
+            mu = float(s1_ord.mean())
+            if not math.isfinite(mu) or mu <= 0.0:
+                return 0.0, 1.0
+            sq_dev = np.sort((s1_ord - mu) ** 2)
+            cv2 = float((sq_dev.sum() / max(sq_dev.size, 1)) / (mu * mu))
+            ok = s2 > 0.0
+            h_eff = float(np.mean((s1[ok] * s1[ok]) / s2[ok])) if np.any(ok) else 1.0
+            return cv2, max(h_eff, 1.0)
     else:
         sub_t = (x_view.gpu_chunk_f64(0, n, device) if pick is None else
                  _to_gpu_f64(x_view.gather_dense(pick), device))
         ordered = (sub_t.abs() / max_val).clamp(0.0, 1.0).sort(dim=1).values
         del sub_t
 
-        def masses(link):
-            return link(ordered).sum(dim=1)
+        def _cv2_and_h(f: float) -> Tuple[float, float]:
+            if f <= 0.0:
+                y = ordered
+            else:
+                c = f / (1.0 - f)
+                if c < 20.0:
+                    y = torch.expm1(c * ordered) * (1.0 / math.expm1(c))
+                else:
+                    e_neg = math.exp(-c)
+                    y = (torch.exp(c * (ordered - 1.0)) - e_neg) * (1.0 / (1.0 - e_neg))
+            s1 = y.sum(dim=1)
+            s2 = y.square().sum(dim=1)
+            s1_ord = s1.sort().values
+            mean = s1_ord.mean()
+            mu = float(mean.item())
+            if not math.isfinite(mu) or mu <= 0.0:
+                return 0.0, 1.0
+            sq_dev = (s1_ord - mean).square().sort().values
+            cv2 = float(((sq_dev.sum() / max(sq_dev.numel(), 1)) / mean.square()).item())
+            ok = s2 > 0.0
+            if bool(ok.any()):
+                h_eff = float(((s1[ok].square()) / s2[ok]).mean().item())
+            else:
+                h_eff = 1.0
+            return cv2, max(h_eff, 1.0)
 
-    def _apply(f: float, u: torch.Tensor) -> torch.Tensor:
-        if f <= 0.0:
-            return u
-        c = f / (1.0 - f)
-        # At c <= 39 this algebraically identical expression is safe on the host.
-        return torch.exp(-c * (1.0 - u)) * torch.expm1(-c * u) / math.expm1(-c)
+    # Scale-free inverse-Herfindahl penalized CV^2: L(f) = CV^2(sum_j Y_ij(f)) * (H(0) / H(f))
+    # Zero magic constants, zero CP10k 1e4 anchor, zero nonzero Heaviside cliff, exact c*X scale invariance!
+    cv0, h0 = _cv2_and_h(0.0)
+    if cv0 <= 0.0:
+        return 0.0
 
     def _loss(f: float) -> float:
-        mass = masses(f/(1.-f)) if device is CPU else masses(lambda u: _apply(f, u))
-        mass = mass.sort().values
-        mean = mass.mean()
-        if float(mean.item()) <= 0.0:
-            return 0.0
-        sq_dev = (mass - mean).square().sort().values
-        return float(((sq_dev.sum() / max(sq_dev.numel(), 1)) / mean.square()).item())
+        cv, h_f = _cv2_and_h(f)
+        return cv * (h0 / h_f)
 
-    vals = [_loss(float(fv)) for fv in grid]
+    vals = [cv0] + [_loss(float(fv)) for fv in grid[1:]]
     best_i = int(np.argmin(vals))
     lo = float(grid[max(0, best_i - 1)])
     hi = float(grid[min(len(grid) - 1, best_i + 1)])
     res = minimize_scalar(_loss, method="bounded", bounds=(lo, hi), options={"xatol": 1e-12, "maxiter": 80})
     f_star = float(res.x) if _loss(float(res.x)) < vals[best_i] else float(grid[best_i])
-    if _loss(f_star) >= vals[0] * (1.0 - 1e-5) or f_star <= 1e-4:
+    if _loss(f_star) >= cv0 * (1.0 - 1e-5) or f_star <= 1e-4:
         return 0.0
     return float(f_star / (1.0 - f_star))
 
@@ -1135,14 +1170,43 @@ def measure_expression(
                 q[i0:i1] = _quantum_smooth_from_sorted(s_abs, tot_b, g).double()
                 del prof_b, s_abs
     else:
+        levels_p1 = np.unique(batch)
+        _fuse_mu = (
+            tf_idx is not None
+            and len(tf_idx) >= 1
+            and 10 <= g - len(tf_idx) <= 8192
+            and n >= 32
+            and int(levels_p1.size) <= 1
+        )
+        if _fuse_mu:
+            _ntf_m = np.ones(g, dtype=bool)
+            _ntf_m[np.asarray(tf_idx, dtype=np.int64)] = False
+            _ntf_idx_p1 = np.flatnonzero(_ntf_m)
+            _ntf_t_p1 = torch.as_tensor(_ntf_idx_p1, dtype=torch.long, device=device)
+            _gn_p1 = float(_ntf_idx_p1.size)
+            _mu_ntf_acc = torch.zeros(int(_ntf_idx_p1.size), dtype=torch.float64, device=device)
+            _fast_mu_f32 = device.type == "cuda" and n > 65536 and getattr(getattr(x_view, "base", None), "dtype", None) == np.float32
         for i0 in range(0, n, rb):
             i1 = min(n, i0 + rb)
-            prof_b = apply_exposure_link(x_view.gpu_chunk(i0, i1, device, dtype=dt_p1), c_link, max_val)
+            raw_b = x_view.gpu_chunk(i0, i1, device, dtype=dt_p1)
+            if _fuse_mu:
+                bt_n = raw_b[:, _ntf_t_p1].float() if _fast_mu_f32 else raw_b[:, _ntf_t_p1]
+                tot_n = bt_n.abs().sum(dim=1, keepdim=True)
+                rt_n = bt_n / torch.where(tot_n > 0, tot_n, 1.0)
+                lg_n = torch.signed_log1p(rt_n, _gn_p1) if is_native_cuda(device) else (rt_n.sign() * torch.log1p(_gn_p1 * rt_n.abs()))
+                _mu_ntf_acc.add_(lg_n.double().sum(dim=0) if lg_n.dtype != torch.float64 else lg_n.sum(dim=0))
+                del bt_n, tot_n, rt_n, lg_n
+            prof_b = apply_exposure_link(raw_b, c_link, max_val)
+            del raw_b
             s_abs = prof_b.abs().sort(dim=1).values
             tot_b = _linked_mass(s_abs)
             total[i0:i1] = tot_b
             q[i0:i1] = _quantum_smooth_from_sorted(s_abs, tot_b, g).double()
             del prof_b, s_abs
+        if _fuse_mu:
+            _mu_ntf_acc.div_(float(max(n, 1)))
+            x_view._mu_ntf_cache = (tuple(int(t_i) for t_i in np.asarray(tf_idx, dtype=np.int64).tolist()), _mu_ntf_acc.cpu())
+            del _mu_ntf_acc, _ntf_t_p1
 
     v_occ = (occ_sum * (float(n) - occ_sum).clamp_min(0.0)) / float(max(n * n, 1))
     v_sum = float(v_occ.sum().item())
@@ -1572,7 +1636,9 @@ def _stream_unified_factors_and_fdr(
 
     # Smooth de-closed exposure denominator: equals total * s_irls on nonnegative compositions (alpha_pos = 1)
     # and 1.0 on centered signed linear SCMs (alpha_pos = 0, avoiding 1/sum|X| collider artifacts without subsampling!)
-    denom_ir_all = (1.0 - alpha_pos) + alpha_pos * (torch.where(total > 0, total, 1.0) * s_irls_vec)
+    tot_pos_m = total > 0
+    tot_mean_ir = float(total[tot_pos_m].mean().item()) if bool(tot_pos_m.any()) else 1.0
+    denom_ir_all = (1.0 - alpha_pos) * tot_mean_ir + alpha_pos * (torch.where(tot_pos_m, total, tot_mean_ir) * s_irls_vec)
     single_gram_vram = g > 8192
     def store(gram):
         return gram if is_native_cuda(device) and not single_gram_vram else gram.cpu()
