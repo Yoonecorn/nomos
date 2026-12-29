@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.11.1] - 2026-12-29
+
+### Summary
+NOMOS v2.11.1 adds native, zero-dependency `.pbx` v1 single-cell file and HTTP range-streaming support directly on top of v2.11.0, with zero changes to the statistical model, ranking weights, e-values, or bundled CUDA kernels (six CUDA binaries byte-identical to v2.11.0 and v2.9.0; exact 0.0 link-weight and e-value difference vs v2.11.0 on all expression matrices).
+
+### Native `.pbx` v1 Support (`_pbx.py`, `api.py`, `__init__.py`)
+- **Direct `.pbx` input everywhere:** `nomos.fit()`, `Nomos.fit()`, `assign_states()`, and `cell_activity()` accept local `.pbx` paths (`str` / `os.PathLike`), `http://` / `https://` `.pbx` URLs (via HTTP 206 range streaming with `Content-Range` and exact byte-length validation), and open `PbxReader` instances (leaving caller-owned handles open). Public helpers `read_pbx`, `PbxReader`, `is_pbx_source`, and `PbxError` are exported from `nomos`.
+- **Zero-dependency reference parity & held-back block stripping:** Verified exact 0-ULP count and `gene/svg` category parity against the reference reader across `10X_XENIUM_V1_MOUSE_BRAIN_TINY.pbx` (`36,553 x 248`), `BRUKER_COSMX_MOUSE_QUARTERBRAIN_1K.pbx` (`44,673 x 950`), and `CXG_24DBD26D-1A3A-4A0C-A4E9-3D95F373217F.pbx` (`4,895 x 19,702`), with exact `0.0` `nomos.fit(pbx)` vs CSR parity. Held-back trajectory/flow blocks (`branch`, `flow`, `fates`, `pseudotime`, `fate_entropy`, `cyclic_phase`, `growth_rate`, and `rheon_*` prefixes) are stripped automatically.
+- **Hardened binary parsing:** Up-front `starts` monotonicity and shard-table pre-allocation bounds guards (`4 * rows + nnz * (width + 1) <= raw`), RFC-1951 `1,032:1` deflate expansion cap with bounded stream decompression, `uint32` `>= 2**31` and out-of-bounds index checks, `_unshuffle` buffer alignment check, negative `-1 -> None` categorical sentinel decoding with out-of-range `PbxError`, and safe boolean-mask / 2D CSR submatrix slicing on `_PbxDataset`.
+
+### Verification
+- **Tests & mutant proof:** `5 / 5` `tests/test_pbx.py` tests fail (`0 passed`) against live v2.11.0 (`383cb7526f30`) and pass `5 / 5` on v2.11.1; full no-PyTorch/no-NVRTC CPU suite (`186 passed, 43 skipped, 0 failed`) and isolated installed-wheel verification pass with `0` failures; `twine check --strict` PASS with source-only sdist (`0` binaries) and `6 / 6` CUDA binaries byte-identical to v2.11.0/v2.9.0.
+
 ## [2.11.0] - 2026-12-28
 
 *(Note: 2.10.0 was skipped/unreleased; v2.11.0 builds directly on live v2.9.0 with six byte-identical CUDA binaries.)*

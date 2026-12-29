@@ -1,8 +1,9 @@
 """nomos: Zero-tuning causal gene regulatory network inference at atlas scale."""
 
+from ._pbx import PbxError, PbxReader, is_pbx_source, read_pbx
 from .api import GRNResult, Nomos, fit
 
 fit_grn = fit
 
-__all__ = ["Nomos", "GRNResult", "fit", "fit_grn"]
-__version__ = "2.11.0"
+__all__ = ["Nomos", "GRNResult", "PbxError", "PbxReader", "fit", "fit_grn", "is_pbx_source", "read_pbx"]
+__version__ = "2.11.1"

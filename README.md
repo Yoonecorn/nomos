@@ -4,7 +4,7 @@
 
 **NOMOS** infers directed, signed gene regulatory networks with finite-sample false discovery control from bulk or single-cell expression data, with zero tuning knobs.
 
-NOMOS installs as a lightweight package under one megabyte with no PyTorch dependency. It runs the same double-precision math on standard CPUs through NumPy and SciPy and on NVIDIA GPUs through bundled native CUDA kernels.
+NOMOS installs as a lightweight package under one megabyte with no PyTorch dependency. It runs the same double-precision math on standard CPUs through NumPy and SciPy and on NVIDIA GPUs through bundled native CUDA kernels, and reads `.pbx` single-cell files and URLs directly with no extra dependencies.
 
 ## Installation and Quick Start
 
@@ -16,7 +16,7 @@ pip install nomos-grn
 import nomos
 
 result = nomos.fit(
-    X,                     # dense array, SciPy sparse matrix, or AnnData
+    X,                     # dense array, SciPy sparse matrix, AnnData, or .pbx path/URL
     tf_names=tf_names,
     gene_names=gene_names,
     batch_key=batch_ids,   # optional string or integer batch covariate

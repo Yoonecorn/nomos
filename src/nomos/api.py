@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 from ._evidence import conditional_ranks, qvalues, randomized_response
 from ._measurement import _ActiveColumnView, apply_exposure_link, measure_expression, scan_active_columns
+from ._pbx import maybe_load_pbx
 from ._response import _condition_support, infer_unified_grn
 
 
@@ -381,6 +382,7 @@ class Nomos:
     ) -> GRNResult:
         """Fit a directed, signed GRN; observational e-BH tests conditional association and perturbation_key adds interventional evidence."""
         t0 = time.perf_counter()
+        data = maybe_load_pbx(data)
         X, gnames = _extract_matrix_and_names(data, gene_names=gene_names, layer=layer)
         N, G = int(X.shape[0]), int(X.shape[1])
 
@@ -1005,6 +1007,7 @@ class Nomos:
 
     def _align_query_data(self, data, layer: Optional[str] = None):
         import pandas as pd
+        data = maybe_load_pbx(data)
         ref = list(self.result_.gene_names)
         if hasattr(data, "X") and hasattr(data, "var_names"):
             names = list(map(str, data.var_names))
