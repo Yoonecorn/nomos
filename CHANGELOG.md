@@ -21,6 +21,39 @@ NOMOS v2.11.0 raises accuracy across the 13 open benchmarks (mean EPR 16.45 to *
 - **Accuracy, nulls & parity:** 13 open benchmarks mean EPR **17.2017**, AUPRC ratio **12.1198**, AUROC **0.7835**, DirAcc **0.7423** (`0` cohorts below 0.50; 8 of 13 clearing 0.50 at 95% CI vs 9 of 13 in v2.9.0); paired L4 Open-13 fit wall `51.57 -> 54.60 s` (+3.03 s); all `17 / 17` core GPU null checks and `6 / 6` 10k multi-lineage nulls return `0` false calls; CPU vs native CUDA agrees within `<= 2.80e-11` (`0` flips across DREAM4-1, DREAM5-1, BMMC 1,500, and Papalexi); paired Norman 2019 matches v2.9.0 to four decimals (`0.7851` all-gene, `0.7807` top-20; `16,987` calls in v2.9.0 vs `16,794` in v2.11.0); `0` cliffs across 0.5x/2x sweeps of six tested parameter settings on BMMC, Papalexi, and Frangieh; `203 passed, 21 skipped, 0 failed` on clean no-PyTorch/no-NVRTC L4 installed-wheel pytest (`99 passed, 27 skipped` local CPU CI); `6 / 6` CUDA binaries byte-identical to v2.9.0.
 - **Honest tradeoffs:** The all-cell multi-lineage scan adds runtime and host RAM on dense large matrices (L4 `5k x 36,601`: 39.94 to 47.47 s, host RAM +78% [2,882.5 to 5,134.9 MiB], VRAM 6,435 to 6,531 MiB; L4 `1M x 2,000`: single-run 66.02 to 82.06 s [75.67 to 80.78 s in an earlier paired L4 run on the pre-release build before the TF-to-TF envelope was added], host RAM flat at 9,026.2 to 9,027.0 MiB, allocator VRAM +1.0 MiB; 16-vCPU CPU `10k x 2,000`: +83% [5.60 to 10.27 s]; `150k x 2,000`: +47% [56.59 to 83.41 s], host RAM flat). Per-cohort regressions: DREAM4 Net 5 EPR (19.67 to 18.87), DREAM5 Net 1 EPR (28.28 to 27.57) and AUPRC (25.71 to 25.07), within-target EPR on 8 of 13 datasets (Replogle 1.44 to 0.87, below random and below best incumbent 1.30), Frangieh within-regulator EPR (323.5 to 286.3, -11.5%), Papalexi within-regulator EPR (14.81 to 13.05), Jackson AUPRC (1.424 to 1.418) and AUROC (0.553 to 0.552), and DirAcc on three cohorts — DREAM5 Net 1 (0.687 to 0.612), Papalexi (0.778 to 0.667), and NeurIPS BMMC (0.538 to 0.519 on 2,553 links) — while Frangieh DirAcc rises +5.26 pp and Replogle rises +3.24 pp. Observational hidden-confounder deconfounding for dense regulons and narrow latent factors remains intentionally at v2.9.0's nominal calibration pending a future unified release.
 
+
+### Detailed Benchmark & Hardware Tables (v2.9.0 vs v2.11.0)
+
+| Dataset | Best Incumbent EPR | v2.9.0 EPR | v2.11.0 EPR | v2.9.0 AUPRC Ratio | v2.11.0 AUPRC Ratio | v2.9.0 AUROC | v2.11.0 AUROC | v2.11.0 DirAcc |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| DREAM4 Net 1 | 13.10 (Pearson) | 17.26 | **18.22** | 13.32 | **13.80** | 0.793 | **0.802** | 0.833 |
+| DREAM4 Net 2 | 9.58 (Pearson) | 13.57 | **14.21** | 10.72 | **10.93** | 0.821 | **0.830** | 0.868 |
+| DREAM4 Net 3 | 16.14 (GENIE3) | 19.27 | **19.53** | 15.38 | **15.77** | 0.790 | **0.802** | 0.757 |
+| DREAM4 Net 4 | 15.34 (PORTIA) | 16.68 | **17.12** | 12.97 | **13.14** | 0.821 | **0.824** | 0.828 |
+| DREAM4 Net 5 | 15.15 (GENIE3) | 19.67 | 18.87 | 15.60 | **16.00** | 0.829 | **0.849** | 0.884 |
+| DREAM5 Net 1 (InSilico) | 27.95 (PORTIA) | 28.28 | 27.57 | 25.71 | 25.07 | 0.812 | **0.813** | 0.612 |
+| DREAM5 Net 3 (E. coli) | 14.06 (PORTIA) | 14.52 | **14.84** | 9.36 | **9.47** | 0.642 | **0.666** | 0.602 |
+| DREAM5 Net 4 (S. cerevisiae) | 3.69 (PORTIA) | 3.70 | 3.67 | 1.62 | **1.62** | 0.563 | **0.564** | 0.537 |
+| Frangieh 2021 (Melanoma) | 16.65 (CellOracleRidge) | 44.16 | **49.23** | 25.29 | **27.69** | 0.954 | **0.960** | 0.868 |
+| Jackson 2020 (Yeast scRNA) | 2.28 (CellOracleRidge) | 3.11 | **3.16** | 1.42 | 1.42 | 0.553 | 0.552 | 0.833 |
+| NeurIPS 2021 BMMC | 6.80 (ppcor) | 9.16 | **11.67** | 3.29 | **3.85** | 0.695 | **0.717** | 0.519 |
+| Papalexi 2021 (ECCITE-seq) | 8.53 (Pearson) | 13.72 | **14.18** | 11.57 | **11.88** | 0.941 | **0.945** | 0.667 |
+| Replogle 2022 (K562) | 5.19 (Pearson) | 10.79 | **11.35** | 6.27 | **6.90** | 0.825 | **0.860** | 0.842 |
+| **Mean (13 Open Benchmarks)** | **11.88** | **16.45** | **17.20** | **11.73** | **12.12** | **0.772** | **0.783** | 0.742 |
+
+| Benchmark (NVIDIA L4 GPU, `compute_fdr=True`) | v2.9.0 Host RAM (MiB) | v2.11.0 Host RAM (MiB) | v2.9.0 Peak VRAM (MiB) | v2.11.0 Peak VRAM (MiB) | v2.9.0 Fit (s) | v2.11.0 Fit (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| 5,000 x 36,601 wide (T=100) | 2882.5 | 5134.9 | 6435 | 6531 | 39.94 | 47.47 |
+| 1,000,000 x 2,000 tall (T=50) | 9026.2 | 9027.0 | 1443 | 1507 | 66.02 | 82.06 |
+
+| Benchmark (16-vCPU CPU, `compute_fdr=True`) | v2.9.0 Peak RAM (MiB) | v2.11.0 Peak RAM (MiB) | v2.9.0 Fit (s) | v2.11.0 Fit (s) | Calls (v2.9.0 / v2.11.0) |
+|---|---:|---:|---:|---:|---:|
+| DREAM4 Net 1 | 189.0 | 184.5 | 0.06 | 0.06 | 0 / 0 |
+| DREAM5 Net 1 | 411.4 | 398.2 | 3.17 | 3.30 | 15 / 15 |
+| Papalexi 2021 (2,386 x 1,761) | 1039.3 | 1049.5 | 4.47 | 5.94 | 3 / 3 |
+| 10,000 x 2,000 (T=50) | 595.6 | 687.3 | 5.60 | 10.27 | 0 / 0 |
+| 150,000 x 2,000 (T=50) | 4746.2 | 4746.7 | 56.59 | 83.41 | 0 / 0 |
+
 ## [2.9.0] - 2026-12-27
 
 ### Summary
