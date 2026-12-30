@@ -2,6 +2,7 @@ import base64
 import http.server
 import json
 import struct
+import sys
 import threading
 import zlib
 from pathlib import Path
@@ -59,6 +60,7 @@ def _write_synthetic_pbx(
     gene_names: list[str],
     cell_obs: dict[str, list[str]],
     *,
+    gene_ids: list[str] | None = None,
     include_cell_chunks: bool = True,
 ) -> Path:
     n_cells, n_genes = X_csr.shape
@@ -87,6 +89,9 @@ def _write_synthetic_pbx(
 
     gn_raw = "\n".join(gene_names).encode("utf-8")
     _add_block("gene/name", "gene", gn_raw, [{"name": "name", "dtype": "utf8", "shape": [n_genes], "at": 0, "bytes": len(gn_raw)}])
+    if gene_ids is not None:
+        gi_raw = "\n".join(gene_ids).encode("utf-8")
+        _add_block("gene/id", "gene", gi_raw, [{"name": "id", "dtype": "utf8", "shape": [n_genes], "at": 0, "bytes": len(gi_raw)}])
     bc_raw = "\n".join(f"cell_{i}" for i in range(n_cells)).encode("utf-8")
     _add_block("cell/barcode", "cell", bc_raw, [{"name": "barcode", "dtype": "utf8", "shape": [n_cells], "at": 0, "bytes": len(bc_raw)}])
 
@@ -545,3 +550,103 @@ def test_pbx_deflate_bomb_prealloc_dos_and_unaligned_sliced_views(tmp_path):
         f_c2 = nomos.fit(np.ascontiguousarray(view_rc), gene_names=gs, tf_names=gs[:6], device="cpu", compute_fdr=True)
         assert float(np.max(np.abs(f_v2.weights - f_c2.weights))) <= 1e-12
         assert np.array_equal(f_v2.selected, f_c2.selected)
+
+
+def test_pbx_duplicate_gene_names_disambiguation(tmp_path, monkeypatch):
+    rng = np.random.default_rng(2112)
+    n, g = 140, 24
+    X = rng.poisson(1.8, size=(n, g)).astype(np.float32)
+    X[:, 10] = rng.poisson(1.0 + 2.5 * (X[:, 0] > 2), size=n).astype(np.float32)
+    X_csr = sparse.csr_matrix(X)
+
+    # Include Ensembl-style repeated symbols ("Y_RNA" x3, "U6" x2), an empty symbol,
+    # a symbol whose plain name collides with "Y_RNA_ENSG0001", and a duplicated gene_id fallback.
+    raw_names = [
+        "TF0", "TF1", "TF2",
+        "Y_RNA", "Y_RNA", "Y_RNA",
+        "Y_RNA_ENSG0001",
+        "U6", "U6",
+        "",
+    ] + [f"GENE{i}" for i in range(10, g)]
+    raw_ids = [
+        "ENSG_TF0", "ENSG_TF1", "ENSG_TF2",
+        "ENSG0001", "ENSG0002", "ENSG0002",
+        "ENSG_COLLIDE",
+        "U6", "U6",
+        "ENSG_EMPTY",
+    ] + [f"ENSG_{i:04d}" for i in range(10, g)]
+
+    pbx_p = _write_synthetic_pbx(
+        tmp_path / "ensembl_dups.pbx",
+        X_csr,
+        raw_names,
+        {"batch": ["B0"] * (n // 2) + ["B1"] * (n - n // 2)},
+        gene_ids=raw_ids,
+    )
+
+    # Raw read_pbx preserves exact on-disk metadata unchanged.
+    raw_d = nomos.read_pbx(pbx_p)
+    assert list(raw_d["var"]["gene_name"]) == raw_names
+    assert list(raw_d["var"]["gene_id"]) == raw_ids
+
+    # load_pbx_dataset disambiguates ONLY duplicate/empty symbols while keeping unique plain names intact.
+    ds = _pbx_mod().load_pbx_dataset(pbx_p)
+    expected = [
+        "TF0", "TF1", "TF2",
+        "Y_RNA_ENSG0001_1", "Y_RNA_ENSG0002", "Y_RNA_ENSG0002_1",
+        "Y_RNA_ENSG0001",
+        "U6", "U6_1",
+        "ENSG_EMPTY",
+    ] + [f"GENE{i}" for i in range(10, g)]
+    assert ds.var_names == expected
+    assert len(set(ds.var_names)) == g
+
+    # Direct nomos.fit(pbx_path) succeeds with plain tf_names and matches explicit CSR fit bit-for-bit.
+    res_pbx = nomos.fit(pbx_p, tf_names=["TF0", "TF1", "TF2"], batch_key="batch", device="cpu", compute_fdr=True)
+    res_csr = nomos.fit(
+        X_csr,
+        gene_names=expected,
+        tf_names=["TF0", "TF1", "TF2"],
+        batch_key=["B0"] * (n // 2) + ["B1"] * (n - n // 2),
+        device="cpu",
+        compute_fdr=True,
+    )
+    assert list(res_pbx.gene_names) == expected
+    assert list(res_pbx.tf_names) == ["TF0", "TF1", "TF2"]
+    assert float(np.max(np.abs(np.asarray(res_pbx.weights) - np.asarray(res_csr.weights)))) == 0.0
+    assert float(np.max(np.abs(np.asarray(res_pbx.evalues) - np.asarray(res_csr.evalues)))) == 0.0
+
+    # assign_states and cell_activity also accept duplicate-symbol .pbx directly.
+    model = nomos.Nomos(device="cpu")
+    model.fit(pbx_p, tf_names=["TF0", "TF1", "TF2"], compute_fdr=False)
+    st = model.assign_states(pbx_p)
+    act = model.cell_activity(pbx_p)
+    assert len(st) == n and act.shape == (n, 3)
+
+    # Mocked panbiota_atlas fast path produces identical disambiguated var_names.
+    import pandas as pd
+    import types
+
+    class _FakeAnnData:
+        def __init__(self):
+            self.X = X_csr
+            self.var = pd.DataFrame({"gene_name": raw_names, "gene_id": raw_ids}, index=raw_ids)
+            self.var_names = pd.Index(raw_ids)
+            self.obs = pd.DataFrame({"batch": ["B0"] * (n // 2) + ["B1"] * (n - n // 2)})
+            self.obs_names = pd.Index([f"cell_{i}" for i in range(n)])
+            self.uns = {"pbx": {"species": "synthetic"}}
+
+    class _FakePbxFile:
+        def __init__(self, path):
+            self.path = path
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def to_anndata(self):
+            return _FakeAnnData()
+
+    fake_mod = types.SimpleNamespace(PbxFile=_FakePbxFile)
+    monkeypatch.setitem(sys.modules, "panbiota_atlas", fake_mod)
+    ds_fast = _pbx_mod().load_pbx_dataset(pbx_p)
+    assert ds_fast.var_names == expected

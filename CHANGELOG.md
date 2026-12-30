@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.11.2] - 2026-12-29
+
+### Summary
+NOMOS v2.11.2 fixes loading `.pbx` archives whose `gene/name` block contains repeated symbols (standard in Ensembl/GENCODE human and mouse single-cell archives, such as repeated `Y_RNA`, `U3`, or `U6` entries). Unique plain symbols are preserved unchanged so `tf_names` matching by plain symbol works seamlessly; only colliding or empty symbols are disambiguated deterministically using `gene/id` (`NAME_GENEID`, falling back to a unique numeric suffix if needed). Model math, null calibration, and all six bundled CUDA binaries are unchanged from v2.11.1 / v2.11.0.
+
+### Fixed
+- **Automatic `.pbx` duplicate `gene/name` disambiguation (`src/nomos/_pbx.py`, `tests/test_pbx.py`):** Added `_disambiguate_gene_names()` across both the built-in zero-dependency `.pbx` reader (`load_pbx_dataset`) and the optional `panbiota_atlas.PbxFile` fast path (`_load_via_panbiota`). Already-unique `.pbx` files pass through unchanged; `read_pbx()` continues to expose raw on-disk `var["gene_name"]` and `var["gene_id"]`; explicit caller-passed `gene_names` with duplicates still raise `ValueError` as before.
+
 ## [2.11.1] - 2026-12-29
 
 ### Summary

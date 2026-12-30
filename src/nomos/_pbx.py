@@ -604,6 +604,46 @@ class _PbxDataset:
         raise TypeError(f"Unsupported _PbxDataset index: {type(key).__name__}")
 
 
+def _disambiguate_gene_names(
+    names: list[str],
+    ids: list[str] | None = None,
+) -> list[str]:
+    """Make duplicate or empty .pbx gene symbols unique while keeping unique plain names unchanged."""
+    n = len(names)
+    clean_names = ["" if x is None else str(x).strip() for x in names]
+    if len(set(clean_names)) == n and "" not in clean_names:
+        return clean_names
+    clean_ids = (
+        ["" if x is None else str(x).strip() for x in ids]
+        if ids is not None and len(ids) == n
+        else None
+    )
+    counts: dict[str, int] = {}
+    for nm in clean_names:
+        counts[nm] = counts.get(nm, 0) + 1
+    used = {nm for nm, c in counts.items() if c == 1 and nm != ""}
+    out: list[str] = []
+    for idx, nm in enumerate(clean_names):
+        if nm != "" and counts[nm] == 1:
+            out.append(nm)
+            continue
+        gid = clean_ids[idx] if clean_ids is not None else ""
+        if nm == "":
+            base = gid if gid else f"gene_{idx}"
+        elif gid and gid != nm:
+            base = f"{nm}_{gid}"
+        else:
+            base = nm
+        cand = base
+        suffix = 1
+        while cand == "" or cand in used:
+            cand = f"{base}_{suffix}"
+            suffix += 1
+        used.add(cand)
+        out.append(cand)
+    return out
+
+
 def _load_via_panbiota(source: str | os.PathLike[str]) -> _PbxDataset | None:
     s = os.fspath(source)
     if s.lower().startswith(("http://", "https://")):
@@ -615,7 +655,9 @@ def _load_via_panbiota(source: str | os.PathLike[str]) -> _PbxDataset | None:
     try:
         with PbxFile(s) as pf:
             a = pf.to_anndata()
-        gnames = list(map(str, a.var["gene_name"])) if "gene_name" in a.var else list(map(str, a.var_names))
+        raw_names = list(a.var["gene_name"]) if "gene_name" in a.var else list(a.var_names)
+        raw_ids = list(a.var["gene_id"]) if "gene_id" in a.var else (list(a.var_names) if "gene_name" in a.var else None)
+        gnames = _disambiguate_gene_names(raw_names, raw_ids)
         obs = {
             c: np.asarray(a.obs[c], dtype=object)
             for c in a.obs.columns
@@ -646,9 +688,18 @@ def load_pbx_dataset(source: str | os.PathLike[str] | PbxReader) -> _PbxDataset:
         if fast is not None:
             return fast
         d = read_pbx(source)
-    gnames = list(map(str, d["var"].get("gene_name") or d["var"].get("gene_id") or []))
-    if len(gnames) != int(d["shape"][1]):
-        gnames = [f"gene_{i}" for i in range(int(d["shape"][1]))]
+    raw_names = d["var"].get("gene_name")
+    raw_ids = d["var"].get("gene_id")
+    n_genes = int(d["shape"][1])
+    if raw_names is not None and len(raw_names) == n_genes:
+        gnames = _disambiguate_gene_names(
+            list(raw_names),
+            list(raw_ids) if raw_ids is not None and len(raw_ids) == n_genes else None,
+        )
+    elif raw_ids is not None and len(raw_ids) == n_genes:
+        gnames = _disambiguate_gene_names(list(raw_ids), None)
+    else:
+        gnames = [f"gene_{i}" for i in range(n_genes)]
     return _PbxDataset(
         X=d["X"],
         var_names=gnames,

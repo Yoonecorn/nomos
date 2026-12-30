@@ -6,4 +6,4 @@ from .api import GRNResult, Nomos, fit
 fit_grn = fit
 
 __all__ = ["Nomos", "GRNResult", "PbxError", "PbxReader", "fit", "fit_grn", "is_pbx_source", "read_pbx"]
-__version__ = "2.11.1"
+__version__ = "2.11.2"
