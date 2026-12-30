@@ -54,3 +54,13 @@ NOMOS first detects the measurement scale of the input counts automatically so r
 Full version history and detailed paired benchmark tables live in [CHANGELOG.md](https://raw.githubusercontent.com/openevidence/nomos/main/CHANGELOG.md). See [CITATION.cff](https://raw.githubusercontent.com/openevidence/nomos/main/CITATION.cff) for citation metadata.
 
 MIT License. Copyright (c) 2026 Alexander Tarashansky, OpenEvidence.
+
+```bibtex
+@software{tarashansky2026nomos,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {nomos: Causal Gene Regulatory Network Inference and In-Silico Perturbation for Single-Cell Transcriptomics},
+  year    = {2026},
+  url     = {https://github.com/openevidence/nomos},
+  note    = {Corresponding author: OpenEvidence}
+}
+```
