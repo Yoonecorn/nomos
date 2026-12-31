@@ -75,17 +75,16 @@ def _match_gene_names(
     symbols: Sequence[str],
     ensembl_ids: Sequence[str] = (),
 ) -> List[str]:
-    """Match catalog symbols (or Ensembl IDs with optional .version suffix) preserving input gene order."""
+    """Match catalog symbols and/or Ensembl IDs (with optional .version suffix) preserving input gene order."""
     sym_set = frozenset(symbols)
-    matched = [g for g in gene_names if g in sym_set]
-    if matched or not ensembl_ids:
-        return matched
     ens_set = frozenset(ensembl_ids)
-    out = []
+    out: List[str] = []
     for g in gene_names:
-        base = g.split(".", 1)[0] if g.startswith("ENSG") else g
-        if base in ens_set:
+        if g in sym_set:
             out.append(g)
+        elif ens_set and g.startswith("ENSG"):
+            if g.split(".", 1)[0] in ens_set:
+                out.append(g)
     return out
 
 

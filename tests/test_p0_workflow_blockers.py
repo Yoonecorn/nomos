@@ -596,21 +596,22 @@ def test_groupby_state_evalues_stay_float64():
 
 
 def test_v213_to_anndata_preserves_qvalues_nested_diag_and_load_file_not_found():
-    """Preserve qvalues CSR in to_anndata(store_dense=False), recurse nested dict diagnostics, and raise FileNotFoundError on missing path."""
+    """Store neg_log10_qvalues CSR safely in to_anndata(store_dense=False), recurse nested dict diagnostics, and raise FileNotFoundError on missing path."""
     X, genes = _make_planted_panel(n=180, g=20, seed=2130)
     adata = ad.AnnData(X=X.astype(np.float32), var=pd.DataFrame(index=genes))
     res = nomos.fit(adata, tf_names=genes[:3], compute_fdr=True, device="cpu")
     res.diagnostics["nested_meta"] = {"alpha": 0.05, "flag": True}
     res.to_anndata(adata, store_dense=False)
-    assert "qvalues" in adata.uns["nomos"]
-    assert sp.issparse(adata.uns["nomos"]["qvalues"])
-    assert adata.uns["nomos"]["qvalues"].dtype == np.float64
+    assert "qvalues" not in adata.uns["nomos"]
+    assert "neg_log10_qvalues" in adata.uns["nomos"]
+    assert sp.issparse(adata.uns["nomos"]["neg_log10_qvalues"])
+    assert adata.uns["nomos"]["neg_log10_qvalues"].dtype == np.float64
     assert isinstance(adata.uns["nomos"]["diagnostics"]["nested_meta"], dict)
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "nested.h5ad")
         adata.write_h5ad(p)
         rt = ad.read_h5ad(p)
-        assert "qvalues" in rt.uns["nomos"]
+        assert "neg_log10_qvalues" in rt.uns["nomos"]
         assert rt.uns["nomos"]["diagnostics"]["nested_meta"]["alpha"] == pytest.approx(0.05)
         with pytest.raises(FileNotFoundError):
             Nomos.load(os.path.join(td, "does_not_exist.nomos"))

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nomos-grn"
-version = "2.13.0"
-description = "Causal gene regulatory network inference, context-aware regulons, and in-silico perturbation at million-cell scale."
+version = "2.13.1"
+description = "Directed gene regulatory network inference, context-aware regulons, and in-silico perturbation at million-cell scale."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -16,6 +16,12 @@ dependencies = [
     "scipy>=1.10",
     "pandas>=2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/openevidence/nomos"
+Repository = "https://github.com/openevidence/nomos"
+Issues = "https://github.com/openevidence/nomos/issues"
+Changelog = "https://github.com/openevidence/nomos/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 anndata = ["anndata>=0.10"]

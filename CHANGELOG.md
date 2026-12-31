@@ -1,5 +1,18 @@
 # Changelog
 
+
+## [2.13.1] - 2026-12-31
+
+### Summary
+NOMOS v2.13.1 hardens public API contracts, container CPU scaling, benchmark reproduction, and scientific-honesty disclosures across the README and figures. Model inference math, null calibration, and all six bundled CUDA binaries are unchanged from v2.13.0.
+
+### Fixed
+- **Safe sparse AnnData export (`src/nomos/api.py:to_anndata`, `format="sparse_edges_v2"`):** Replaced sparse CSR `qvalues` (where implicit zeros evaluated as `q = 0.0 <= 0.05`) with `neg_log10_qvalues` (implicit zero = `q = 1.0`), `selected`, `evalues`, and exact `qvalue` on retained rows in `edges`, while persisting per-state regulons under `adata.uns["nomos"]["states"]`.
+- **`groupby` + `perturbation_key` isolation (`src/nomos/api.py`):** Per-state observational fits and centroids now use strictly control cells within each group and fuse state-specific interventional evidence via `randomized_response`, never mixing perturbed cells into observational state covariance.
+- **Query, perturbation, and FDR validation (`src/nomos/api.py`):** `cell_activity()` and `assign_states()` now reject wrong column counts and `NaN`/`Inf` values cleanly with `ValueError`; aligned `GRNResult.simulate_perturbation` and `Nomos.simulate_perturbation` positional signatures `(perturbations, n_steps=None, as_series=True, state=None)` and validated `n_steps >= 1` and finite deltas; validated `0 < fdr_alpha < 1`, `0 < fdr < 1`, `top_k >= 1`, and excluded diagonal self-loops from `selected`; rejected `.gz` paths in `Nomos.save()` and complex dtypes; added `UserWarning` when explicit `tf_names` entries are unmatched.
+- **Mixed symbol + Ensembl TF catalogs (`src/nomos/_tf_catalogs.py`):** `_match_gene_names()` now matches both gene symbols and Ensembl `ENSG...` IDs in a single pass instead of dropping all Ensembl IDs when one symbol matches.
+- **Container CPU quota (`src/nomos/_numpy.py`):** `active_threads()` and `thread_scope()` now respect Linux cgroup v2 (`cpu.max`) and v1 (`cpu.cfs_quota_us`), eliminating container CFS oversubscription slowdowns.
+- **Packaging, CI, benchmarks, and figures (`pyproject.toml`, `.github/workflows/publish.yml`, `benchmarks/`, `figures/`):** Added `[project.urls]`, added isolated installed-wheel pytest smoke test to `publish.yml`, fixed DREAM4 matched multifactorial gold standard and DREAM5 official tested pair universe in `benchmarks/reproduce.py`, added exact tie-averaged EPR and `benchmarks/reproduce_public.py`, and renamed `CellOracle ridge` to `Unguided Ridge` in the README plates.
 ## v2.13.0 (2026-12-30)
 
 Workflow ergonomics, multi-core whole-transcriptome CPU scaling, unified zero-histogram all-cell streaming, and public benchmark reproduction.

@@ -764,13 +764,82 @@ _THREAD_LIMIT: ContextVar[int | None] = ContextVar("_nomos_thread_limit", defaul
 _THREAD_POOL: ContextVar[list | None] = ContextVar("_nomos_thread_pool", default=None)
 
 
+def _parse_cgroup_v2_cpu_max(path: str) -> int | None:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            parts = fh.read().strip().split()
+        if len(parts) >= 2 and parts[0] != "max":
+            quota = int(parts[0])
+            period = int(parts[1])
+            if quota > 0 and period > 0:
+                return max(1, quota // period)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _cgroup_cpu_quota() -> int | None:
+    """Read effective Linux cgroup v2 (cpu.max) or v1 (cpu.cfs_quota_us) integer CPU quota, if bounded."""
+    best: int | None = None
+    # Walk cgroup v2 hierarchy from the process's own cgroup up to /sys/fs/cgroup
+    v2_paths: list[str] = []
+    v1_rel: str | None = None
+    try:
+        with open("/proc/self/cgroup", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.strip().split(":", 2)
+                if len(parts) != 3:
+                    continue
+                hid, ctrls, rel = parts
+                rel_clean = rel.lstrip("/")
+                if hid == "0" and ctrls == "":
+                    cur = os.path.join("/sys/fs/cgroup", rel_clean) if rel_clean else "/sys/fs/cgroup"
+                    while True:
+                        v2_paths.append(os.path.join(cur, "cpu.max"))
+                        if cur == "/sys/fs/cgroup" or cur == "/":
+                            break
+                        cur = os.path.dirname(cur)
+                elif "cpu" in ctrls.split(","):
+                    v1_rel = rel_clean
+    except OSError:
+        pass
+    if "/sys/fs/cgroup/cpu.max" not in v2_paths:
+        v2_paths.append("/sys/fs/cgroup/cpu.max")
+    for p in v2_paths:
+        q = _parse_cgroup_v2_cpu_max(p)
+        if q is not None:
+            best = q if best is None else min(best, q)
+    if best is not None:
+        return best
+
+    # Fallback: Linux cgroup v1 cpu.cfs_quota_us / cpu.cfs_period_us
+    v1_dirs = ["/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"]
+    if v1_rel:
+        v1_dirs = [os.path.join(d, v1_rel) for d in v1_dirs] + v1_dirs
+    for d in v1_dirs:
+        try:
+            with open(os.path.join(d, "cpu.cfs_quota_us"), "r", encoding="utf-8") as fq:
+                quota = int(fq.read().strip())
+            with open(os.path.join(d, "cpu.cfs_period_us"), "r", encoding="utf-8") as fp:
+                period = int(fp.read().strip())
+            if quota > 0 and period > 0:
+                q = max(1, quota // period)
+                best = q if best is None else min(best, q)
+        except (OSError, ValueError):
+            continue
+    return best
+
+
 def active_threads() -> int:
-    """Resolve effective CPU worker count from active n_threads scope, affinity, and env limits."""
+    """Resolve effective CPU worker count from active n_threads scope, affinity, cgroup quota, and env limits."""
     explicit = _THREAD_LIMIT.get()
     if explicit is not None:
         return max(1, int(explicit))
     cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
     workers = max(1, int(cpu))
+    cg_quota = _cgroup_cpu_quota()
+    if cg_quota is not None:
+        workers = min(workers, cg_quota)
     for k in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
         limit = os.environ.get(k, '')
         if limit.isdecimal() and int(limit) > 0:
@@ -838,14 +907,20 @@ def thread_scope(n_threads: int | None = None):
 
     tpc_ctx = None
     ctypes_saved = []
-    if n_int is not None:
+    blas_target = n_int
+    if blas_target is None:
+        cg_quota = _cgroup_cpu_quota()
+        host_cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+        if cg_quota is not None and cg_quota < host_cpus:
+            blas_target = active_threads()
+    if blas_target is not None:
         try:
             from threadpoolctl import threadpool_limits
-            tpc_ctx = threadpool_limits(limits=n_int)
+            tpc_ctx = threadpool_limits(limits=blas_target)
             tpc_ctx.__enter__()
         except Exception:
             tpc_ctx = None
-            ctypes_saved = _ctypes_blas_set_threads(n_int)
+            ctypes_saved = _ctypes_blas_set_threads(blas_target)
     try:
         yield
     finally:

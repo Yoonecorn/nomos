@@ -130,6 +130,30 @@ def _sanitize_json_diagnostics(diag: Optional[Dict[str, object]]) -> Dict[str, o
     return out
 
 
+def _validate_fdr(val: float, name: str = "fdr") -> float:
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite float strictly between 0 and 1, not bool.")
+    fv = float(val)
+    if not math.isfinite(fv) or not (0.0 < fv < 1.0):
+        raise ValueError(f"{name} must be a finite float strictly between 0 and 1, got {val!r}.")
+    return fv
+
+
+def _validate_top_k(val: int) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"top_k must be a positive integer >= 1, got {val!r}.")
+    iv = int(val)
+    if iv < 1:
+        raise ValueError(f"top_k must be a positive integer >= 1, got {val!r}.")
+    return iv
+
+
+def _check_not_complex(X) -> None:
+    dt = getattr(X, "dtype", None)
+    if dt is not None and np.issubdtype(np.dtype(dt), np.complexfloating):
+        raise TypeError(f"Complex-valued expression matrices ({dt}) are not supported; pass real numeric values.")
+
+
 def _empty_regulons_df():
     import pandas as pd
     return pd.DataFrame({
@@ -157,14 +181,19 @@ def _extract_matrix_and_names(
             X = data.layers[layer]
         else:
             X = data.X
+        _check_not_complex(X)
         gnames = list(map(str, data.var_names)) if gene_names is None else list(map(str, gene_names))
         return _ensure_sliceable(X), gnames
     if _is_frame(data):
+        for dt in data.dtypes:
+            if np.issubdtype(np.dtype(dt), np.complexfloating):
+                raise TypeError(f"Complex-valued expression DataFrames ({dt}) are not supported; pass real numeric values.")
         gnames = list(map(str, data.columns)) if gene_names is None else list(map(str, gene_names))
         return data.to_numpy(dtype=np.float64), gnames
     if layer is not None:
         raise ValueError("`layer` requires an AnnData object with `.layers`.")
     X = _ensure_sliceable(data)
+    _check_not_complex(X)
     if len(X.shape) != 2:
         raise ValueError(f"Expected a 2D cells-by-genes matrix, got shape {X.shape}.")
     G = int(X.shape[1])
@@ -370,15 +399,15 @@ class GRNResult:
 
     def simulate_perturbation(
         self,
-        perturbations: Dict[str, float],
-        state: Optional[Union[int, str]] = None,
+        perturbations: Dict[Union[str, int], float],
         n_steps: Optional[int] = None,
         as_series: bool = True,
+        state: Optional[Union[int, str]] = None,
     ):
         """Delegate counterfactual perturbation simulation to the fitted `Nomos` model."""
         if self._model is None:
             raise RuntimeError("No fitted `Nomos` model attached to this `GRNResult`.")
-        return self._model.simulate_perturbation(perturbations, state=state, n_steps=n_steps, as_series=as_series)
+        return self._model.simulate_perturbation(perturbations, n_steps=n_steps, as_series=as_series, state=state)
 
     def cell_activity(self, data, layer: Optional[str] = None, as_dataframe: bool = True):
         """Delegate out-of-sample cell regulon activity scoring to the fitted `Nomos` model."""
@@ -440,6 +469,10 @@ class GRNResult:
     ) -> pd.DataFrame:
         """Return a tidy directed TF -> Target table sorted by absolute regulatory strength."""
         import pandas as pd
+        if fdr is not None:
+            fdr = _validate_fdr(fdr, "fdr")
+        if top_k is not None:
+            top_k = _validate_top_k(top_k)
         if state is None:
             W, Q, E, S = self.weights, self.qvalues, self.evalues, self.selected
         else:
@@ -480,6 +513,10 @@ class GRNResult:
     ) -> pd.DataFrame:
         """Return the cell-state-specific regulatory matrix (or tidy table when `as_table=True`), with optional FDR filtering."""
         import pandas as pd
+        if fdr is not None:
+            fdr = _validate_fdr(fdr, "fdr")
+        if top_k is not None:
+            top_k = _validate_top_k(top_k)
         idx = self._resolve_state_idx(state)
         if as_table:
             return self.regulons(fdr=fdr, top_k=top_k, state=idx)
@@ -514,14 +551,63 @@ class GRNResult:
     ) -> None:
         """Attach compact sparse/edge-list GRN to `adata.uns[key]` and per-cell TF activity to `adata.obsm[activity_key]`.
 
-        By default (``store_dense=False``), stores only retained edges as a tidy DataFrame plus compact
-        sparse CSR matrices (avoiding multi-GB dense ``(T, G)`` arrays in ``.h5ad`` files) and computes
-        ``adata.obsm["X_nomos_activity"]`` from the attached fitted ``Nomos`` model.
+        By default (``store_dense=False``, ``format="sparse_edges_v2"``), stores retained edges in a tidy
+        ``edges`` DataFrame (with exact ``qvalue``) plus sparse CSR matrices for ``weights``, ``evalues``,
+        ``selected``, and ``neg_log10_qvalues`` (``-log10(max(q, 1e-300))`` so implicit zeros encode ``q = 1.0``
+        rather than ``q = 0.0``). Dense ``qvalues`` arrays are stored only when ``store_dense=True``.
+        Per-state regulons are also persisted under ``adata.uns[key]["states"]`` when present.
         """
         import pandas as pd
+        if fdr is not None:
+            fdr = _validate_fdr(fdr, "fdr")
+        if top_k is not None:
+            top_k = _validate_top_k(top_k)
         W = np.asarray(self.weights)
         T, G = int(W.shape[0]), int(W.shape[1])
         clean_diag = _sanitize_diagnostics(self.diagnostics)
+
+        def _build_sparse_bundle(W_m, Q_m, E_m, S_m, eff_fdr_m, eff_top_k_m):
+            rs, cs, w_vals, abs_w = self._extract_edge_indices(np.asarray(W_m), Q_m, eff_fdr_m, eff_top_k_m)
+            if rs.size == 0:
+                edges_df = _empty_regulons_df()
+                w_csr = sparse.csr_matrix((T, G), dtype=np.float32)
+                nlq_csr = sparse.csr_matrix((T, G), dtype=np.float64) if Q_m is not None else None
+                e_csr = sparse.csr_matrix((T, G), dtype=np.float64) if E_m is not None else None
+                s_csr = sparse.csr_matrix((T, G), dtype=bool) if S_m is not None else None
+            else:
+                tf_arr = np.asarray(self.tf_names, dtype=object)[rs]
+                gn_arr = np.asarray(self.gene_names, dtype=object)[cs]
+                q_vals = np.asarray(Q_m)[rs, cs].astype(np.float64, copy=False) if Q_m is not None else np.full(rs.size, np.nan)
+                e_vals = np.asarray(E_m)[rs, cs].astype(np.float64, copy=False) if E_m is not None else np.full(rs.size, np.nan)
+                s_vals = np.asarray(S_m, dtype=bool)[rs, cs] if S_m is not None else np.zeros(rs.size, dtype=bool)
+                edges_df = pd.DataFrame({
+                    "tf": tf_arr,
+                    "target": gn_arr,
+                    "weight": w_vals,
+                    "abs_weight": abs_w,
+                    "qvalue": q_vals,
+                    "evalue": e_vals,
+                    "selected": s_vals,
+                })
+                w_csr = sparse.csr_matrix((w_vals.astype(np.float32, copy=False), (rs, cs)), shape=(T, G))
+                if Q_m is not None:
+                    nlq = -np.log10(np.clip(q_vals, 1e-300, 1.0))
+                    nlq_csr = sparse.csr_matrix((nlq, (rs, cs)), shape=(T, G))
+                else:
+                    nlq_csr = None
+                e_csr = (
+                    sparse.csr_matrix((e_vals.astype(np.float64, copy=False), (rs, cs)), shape=(T, G))
+                    if E_m is not None else None
+                )
+                if S_m is not None:
+                    sel_mask = s_vals
+                    s_csr = sparse.csr_matrix(
+                        (np.ones(int(sel_mask.sum()), dtype=bool), (rs[sel_mask], cs[sel_mask])),
+                        shape=(T, G),
+                    )
+                else:
+                    s_csr = None
+            return edges_df, w_csr, nlq_csr, e_csr, s_csr
 
         if store_dense:
             payload: Dict[str, object] = {
@@ -550,56 +636,19 @@ class GRNResult:
                         UserWarning,
                         stacklevel=2,
                     )
-            rs, cs, w_vals, abs_w = self._extract_edge_indices(W, self.qvalues, eff_fdr, eff_top_k)
-            if rs.size == 0:
-                edges = _empty_regulons_df()
-                w_csr = sparse.csr_matrix((T, G), dtype=np.float32)
-                q_csr = sparse.csr_matrix((T, G), dtype=np.float64) if self.qvalues is not None else None
-                e_csr = sparse.csr_matrix((T, G), dtype=np.float64) if self.evalues is not None else None
-                s_csr = sparse.csr_matrix((T, G), dtype=bool) if self.selected is not None else None
-            else:
-                tf_arr = np.asarray(self.tf_names, dtype=object)[rs]
-                gn_arr = np.asarray(self.gene_names, dtype=object)[cs]
-                q_vals = np.asarray(self.qvalues)[rs, cs].astype(np.float64, copy=False) if self.qvalues is not None else np.full(rs.size, np.nan)
-                e_vals = np.asarray(self.evalues)[rs, cs].astype(np.float64, copy=False) if self.evalues is not None else np.full(rs.size, np.nan)
-                s_vals = np.asarray(self.selected, dtype=bool)[rs, cs] if self.selected is not None else np.zeros(rs.size, dtype=bool)
-                edges = pd.DataFrame({
-                    "tf": tf_arr,
-                    "target": gn_arr,
-                    "weight": w_vals,
-                    "abs_weight": abs_w,
-                    "qvalue": q_vals,
-                    "evalue": e_vals,
-                    "selected": s_vals,
-                })
-                w_csr = sparse.csr_matrix((w_vals.astype(np.float32, copy=False), (rs, cs)), shape=(T, G))
-                q_csr = (
-                    sparse.csr_matrix((q_vals.astype(np.float64, copy=False), (rs, cs)), shape=(T, G))
-                    if self.qvalues is not None else None
-                )
-                e_csr = (
-                    sparse.csr_matrix((e_vals.astype(np.float64, copy=False), (rs, cs)), shape=(T, G))
-                    if self.evalues is not None else None
-                )
-                if self.selected is not None:
-                    sel_mask = s_vals
-                    s_csr = sparse.csr_matrix(
-                        (np.ones(int(sel_mask.sum()), dtype=bool), (rs[sel_mask], cs[sel_mask])),
-                        shape=(T, G),
-                    )
-                else:
-                    s_csr = None
-
+            edges, w_csr, nlq_csr, e_csr, s_csr = _build_sparse_bundle(
+                W, self.qvalues, self.evalues, self.selected, eff_fdr, eff_top_k
+            )
             payload = {
-                "format": "sparse_edges_v1",
+                "format": "sparse_edges_v2",
                 "edges": edges,
                 "weights": w_csr,
                 "tf_names": list(self.tf_names),
                 "gene_names": list(self.gene_names),
                 "diagnostics": clean_diag,
             }
-            if q_csr is not None:
-                payload["qvalues"] = q_csr
+            if nlq_csr is not None:
+                payload["neg_log10_qvalues"] = nlq_csr
             if e_csr is not None:
                 payload["evalues"] = e_csr
             if s_csr is not None:
@@ -609,6 +658,34 @@ class GRNResult:
 
         if self.state_names is not None:
             payload["state_names"] = list(self.state_names)
+            if self.state_weights is not None and len(self.state_weights) == len(self.state_names):
+                states_payload: Dict[str, Dict[str, object]] = {}
+                for s_i, s_name in enumerate(self.state_names):
+                    sw = np.asarray(self.state_weights[s_i])
+                    sq = self.state_qvalues[s_i] if (self.state_qvalues is not None and s_i < len(self.state_qvalues)) else None
+                    se = self.state_evalues[s_i] if (self.state_evalues is not None and s_i < len(self.state_evalues)) else None
+                    ss = self.state_selected[s_i] if (self.state_selected is not None and s_i < len(self.state_selected)) else None
+                    if store_dense:
+                        s_entry: Dict[str, object] = {"weights": sw}
+                        if sq is not None:
+                            s_entry["qvalues"] = np.asarray(sq)
+                        if se is not None:
+                            s_entry["evalues"] = np.asarray(se)
+                        if ss is not None:
+                            s_entry["selected"] = np.asarray(ss, dtype=bool)
+                    else:
+                        s_eff_fdr = fdr if sq is not None else None
+                        s_eff_top_k = top_k if (s_eff_fdr is not None or top_k is not None) else 250_000
+                        _, sw_csr, snlq_csr, se_csr, ss_csr = _build_sparse_bundle(sw, sq, se, ss, s_eff_fdr, s_eff_top_k)
+                        s_entry = {"weights": sw_csr}
+                        if snlq_csr is not None:
+                            s_entry["neg_log10_qvalues"] = snlq_csr
+                        if se_csr is not None:
+                            s_entry["evalues"] = se_csr
+                        if ss_csr is not None:
+                            s_entry["selected"] = ss_csr
+                    states_payload[str(s_name)] = s_entry
+                payload["states"] = states_payload
 
         if compute_activity and activity_key is not None:
             if self._model is not None:
@@ -691,6 +768,7 @@ class Nomos:
     ) -> GRNResult:
         """Fit a directed, signed GRN; observational e-BH tests conditional association and perturbation_key adds interventional evidence."""
         t0 = time.perf_counter()
+        fdr_alpha = _validate_fdr(fdr_alpha, "fdr_alpha")
         data = maybe_load_pbx(data)
         X, gnames = _extract_matrix_and_names(data, gene_names=gene_names, layer=layer)
         N, G = int(X.shape[0]), int(X.shape[1])
@@ -770,25 +848,37 @@ class Nomos:
             t_names = list(matched_tfs)
             tf_source = f"catalog:{sp_hit}"
         else:
-            tf_idx_list, t_names = [], []
+            tf_idx_list, t_names, dropped_tfs = [], [], []
             seen_tf: set[int] = set()
             for t in tf_names:
                 if isinstance(t, (bool, np.bool_)):
                     raise TypeError("tf_names entries must be gene names (str) or integer column indices, not bool.")
                 if isinstance(t, (int, np.integer)):
                     ti = int(t)
-                    if 0 <= ti < G and ti not in seen_tf:
-                        seen_tf.add(ti)
-                        tf_idx_list.append(ti)
-                        t_names.append(gnames[ti])
+                    if 0 <= ti < G:
+                        if ti not in seen_tf:
+                            seen_tf.add(ti)
+                            tf_idx_list.append(ti)
+                            t_names.append(gnames[ti])
+                    else:
+                        dropped_tfs.append(t)
                 elif str(t) in gene_to_idx:
                     ti = gene_to_idx[str(t)]
                     if ti not in seen_tf:
                         seen_tf.add(ti)
                         tf_idx_list.append(ti)
                         t_names.append(str(t))
+                else:
+                    dropped_tfs.append(t)
             if not tf_idx_list:
                 raise ValueError("None of the supplied tf_names matched the expression matrix genes.")
+            if dropped_tfs:
+                sample = dropped_tfs[:5]
+                warnings.warn(
+                    f"{len(dropped_tfs)} supplied tf_names did not match expression matrix genes and were ignored (e.g. {sample}).",
+                    UserWarning,
+                    stacklevel=2,
+                )
             tf_idx = np.asarray(tf_idx_list, dtype=np.int64)
 
         T = len(tf_idx)
@@ -804,14 +894,14 @@ class Nomos:
             if not np.all(np.isfinite(pt_arr)):
                 raise ValueError("`pseudotime` must contain only finite numeric values.")
             warnings.warn(
-                "`pseudotime` is deprecated and unused in nomos v2.2.0 (directionality is inferred directly).",
+                "`pseudotime` is deprecated and unused (directionality is inferred directly).",
                 UserWarning,
                 stacklevel=2,
             )
         if split_key is not None:
             _extract_obs_labels(data, split_key, N, "split_key")
             warnings.warn(
-                "`split_key` is deprecated and unused in nomos v2.2.0 (e-values are deterministic without sample splitting).",
+                "`split_key` is deprecated and unused (e-values are deterministic without sample splitting).",
                 UserWarning,
                 stacklevel=2,
             )
@@ -1187,9 +1277,10 @@ class Nomos:
         beta_std[np.arange(T), tf_idx] = 0.0
         q_vals, sel = None, None
         if compute_fdr and e_vals is not None:
+            included[np.arange(T), tf_idx] = False
             e_vals[~included] = 0.0
             q_vals = qvalues(e_vals, included)
-            sel = q_vals <= float(fdr_alpha)
+            sel = (q_vals <= float(fdr_alpha)) & included
 
         state_weights: List[np.ndarray] = []
         state_qvalues: Optional[List[np.ndarray]] = [] if compute_fdr else None
@@ -1203,7 +1294,11 @@ class Nomos:
             state_weights, state_names = [], []
             for gl in u_groups:
                 g_mask = group_arr == gl
-                ng = int(g_mask.sum())
+                # When perturbation_key is supplied, observational per-state inference uses ONLY control cells
+                # in that state (never mixing perturbed cells into observational covariance), then fuses any
+                # state-specific interventional evidence via randomized_response.
+                g_obs_mask = (g_mask & control) if pert_arr is not None else g_mask
+                ng = int(g_obs_mask.sum())
                 if ng < 4:
                     state_weights.append(np.zeros_like(weights, dtype=np.float32))
                     if compute_fdr:
@@ -1212,25 +1307,26 @@ class Nomos:
                         state_selected.append(np.zeros((T, G), dtype=bool))
                     centroids_list.append(np.zeros(G, dtype=np.float64))
                 else:
-                    g_idx = np.where(g_mask)[0]
-                    Xg_sub = _subset_rows(X, g_idx, chunk_size=self.chunk_size)
+                    g_obs_idx = np.where(g_obs_mask)[0]
+                    Xg_sub = _subset_rows(X, g_obs_idx, chunk_size=self.chunk_size)
                     act_g = scan_active_columns(Xg_sub, dev, chunk_size=self.chunk_size)
                     wg_full = np.zeros((T, G), dtype=np.float64)
                     eg_full = np.zeros((T, G), dtype=np.float64) if compute_fdr else None
                     inc_g = np.zeros((T, G), dtype=bool)
+                    elig_g = np.zeros((T, G), dtype=bool)
                     state_ref = None
+                    c_link_g, max_val_g = c_link, max_val
                     cent_full = np.zeros(G, dtype=np.float64)
                     if len(act_g) >= 2:
                         o2ag = np.full(G, -1, dtype=np.int64); o2ag[act_g] = np.arange(len(act_g), dtype=np.int64)
                         tfm_g = o2ag[tf_idx] >= 0
                         tfr_g = np.where(tfm_g)[0]; tfc_g = o2ag[tf_idx[tfm_g]]
                         if len(tfc_g) >= 1:
-                            inc_g[np.ix_(tfr_g, act_g)] = True
-                            inc_g[np.arange(T), tf_idx] = False
-                            if mask_arr is not None:
-                                inc_g &= mask_arr
+                            elig_g[np.ix_(tfr_g, act_g)] = True
+                            elig_g[np.arange(T), tf_idx] = False
+                            inc_g = (elig_g & mask_arr) if mask_arr is not None else elig_g.copy()
                             vg = _ActiveColumnView(Xg_sub, act_g)
-                            batch_g = batch_arr[g_mask]
+                            batch_g = batch_arr[g_obs_mask]
                             zg_sq, zg_lg, pg_sub, eg, scg, dg, c_link_g, max_val_g, fdr_bundle_g = measure_expression(
                                 vg, batch_g, dev, chunk_size=self.chunk_size,
                                 compute_fdr=compute_fdr, tf_idx=tfc_g,
@@ -1242,7 +1338,7 @@ class Nomos:
                                 x_view=vg, batch_ids=batch_g, c_link=c_link_g, max_val=max_val_g,
                                 chunk_size=self.chunk_size,
                             )
-                            if mg_act is not None and prior_arr is not None:
+                            if mg_act is not None and (prior_arr is not None or pert_arr is not None):
                                 state_ref = np.zeros_like(wg_full)
                                 state_ref[np.ix_(tfr_g, act_g)] = wg_act
                             _condition_support(wg_act, bg_act, zg_sq, scg, tg, ng, mg_act)
@@ -1259,7 +1355,66 @@ class Nomos:
                                 del e_g_act
                             del fdr_bundle_g, wg_act, pg_sub
                             vg.clear_gpu_cache()
-                    # Compute group centroid in exposure-normalized closed log-rate space (library-size & positive-scale invariant!)
+                    wg_full = _apply_prior_sign_safe(wg_full, prior_arr, mask_arr, tf_idx, state_ref)
+                    if pert_arr is not None and int((g_mask & ~control).sum()) > 0:
+                        g_all_idx = np.where(g_mask)[0]
+                        Xg_all = _subset_rows(X, g_all_idx, chunk_size=self.chunk_size)
+                        act_g_all = scan_active_columns(Xg_all, dev, chunk_size=self.chunk_size)
+                        if len(act_g_all) >= 2:
+                            vg_all = _ActiveColumnView(Xg_all, act_g_all)
+                            o2a_ga = np.full(G, -1, dtype=np.int64); o2a_ga[act_g_all] = np.arange(len(act_g_all), dtype=np.int64)
+                            tfm_ga = o2a_ga[tf_idx] >= 0
+                            tfr_ga = np.where(tfm_ga)[0]; tfc_ga = o2a_ga[tf_idx[tfm_ga]]
+                            if len(tfc_ga) > 0:
+                                rate_ga = _stream_linked_rates(vg_all, c_link_g, max_val_g, dev, chunk_size=self.chunk_size)
+                                batch_ga = batch_arr[g_mask]
+                                ctrl_ga = control[g_mask]
+                                pert_ga = pert_arr[g_mask]
+                                obs_eff_ga, rel_pert_ga, e_pert_ga, avail_ga = randomized_response(
+                                    rate_ga, batch_ga, ctrl_ga, pert_ga, tfc_ga,
+                                    [t_names[i] for i in tfr_ga], float(fdr_alpha),
+                                    compute_fdr=compute_fdr, device=dev,
+                                )
+                                del rate_ga
+                                ref_ga = wg_full if state_ref is None else _apply_prior_sign_safe(state_ref, prior_arr, None, tf_idx)
+                                w_inc_ga = ref_ga[elig_g]
+                                w_ref_rms_g = max(float(np.sqrt(np.mean(w_inc_ga * w_inc_ga))) if w_inc_ga.size > 0 else 1.0, 1.0)
+                                obs_inc_g = inc_g.copy()
+                                act_ga_mask = np.zeros(G, dtype=bool); act_ga_mask[act_g_all] = True
+                                eff_sq_sum_g, eff_sq_cnt_g = 0.0, 0
+                                trt_cache_g = {}
+                                for lk, ri in enumerate(tfr_ga):
+                                    tr = np.where((pert_ga == t_names[ri]) & ~ctrl_ga)[0]
+                                    trt_cache_g[lk] = tr
+                                    if len(tr) > 0 and avail_ga[lk]:
+                                        pe = act_ga_mask.copy(); pe[tf_idx[ri]] = False
+                                        elig_g[ri] |= pe
+                                        inc_g[ri] |= (pe & mask_arr[ri]) if mask_arr is not None else pe
+                                        if rel_pert_ga[lk] > 0:
+                                            ef = np.zeros(G, dtype=np.float64); ef[act_g_all] = obs_eff_ga[lk]
+                                            vp = ef[elig_g[ri]]
+                                            eff_sq_sum_g += float(np.dot(vp, vp))
+                                            eff_sq_cnt_g += int(vp.size)
+                                eff_rms_g = math.sqrt(eff_sq_sum_g / max(eff_sq_cnt_g, 1)) if eff_sq_cnt_g > 0 else 0.0
+                                eff_den_g = max(eff_rms_g, 1.0 / math.sqrt(max(ng, 1)))
+                                for lk, ri in enumerate(tfr_ga):
+                                    if len(trt_cache_g[lk]) > 0 and avail_ga[lk]:
+                                        if rel_pert_ga[lk] > 0 and eff_rms_g > 1e-12:
+                                            ef = np.zeros(G, dtype=np.float64); ef[act_g_all] = obs_eff_ga[lk]
+                                            ef[tf_idx[ri]] = 0.0
+                                            se_g = ef * ((w_ref_rms_g / eff_den_g) * (1.0 + rel_pert_ga[lk]))
+                                            wg_full[ri] = np.where(
+                                                obs_inc_g[ri],
+                                                (1.0 - rel_pert_ga[lk]) * wg_full[ri] + rel_pert_ga[lk] * se_g,
+                                                rel_pert_ga[lk] * se_g,
+                                            )
+                                        if compute_fdr and eg_full is not None:
+                                            ep_g = np.zeros(G, dtype=np.float64); ep_g[act_g_all] = e_pert_ga[lk]
+                                            eg_full[ri] = np.where(obs_inc_g[ri], 0.5 * (eg_full[ri] + ep_g), ep_g)
+                                if mask_arr is not None:
+                                    wg_full = np.where(mask_arr, wg_full, 0.0)
+                            vg_all.clear_gpu_cache()
+                    # Compute group centroid in exposure-normalized closed log-rate space on control cells
                     if ng >= 4 and len(active_idx) > 0:
                         vg_cent = _ActiveColumnView(Xg_sub, active_idx)
                         c_sum_g = np.zeros(len(active_idx), dtype=np.float64)
@@ -1275,13 +1430,13 @@ class Nomos:
                             c_sum_g += lg_c.sum(dim=0).cpu().numpy()
                             del blk_c, pr_c, tot_c, rt_c, lg_c
                         cent_full[active_idx] = c_sum_g / float(ng)
-                    wg_full = _apply_prior_sign_safe(wg_full, prior_arr, mask_arr, tf_idx, state_ref)
                     wg_full[np.arange(T), tf_idx] = 0.0
                     state_weights.append(wg_full.astype(np.float32))
                     if compute_fdr and eg_full is not None:
+                        inc_g[np.arange(T), tf_idx] = False
                         eg_full[~inc_g] = 0.0
                         qg_full = qvalues(eg_full, inc_g)
-                        sel_g = qg_full <= float(fdr_alpha)
+                        sel_g = (qg_full <= float(fdr_alpha)) & inc_g
                         state_qvalues.append(qg_full.astype(st_fdr_dt, copy=False))
                         state_evalues.append(eg_full.astype(np.float64, copy=False))
                         state_selected.append(sel_g)
@@ -1383,10 +1538,26 @@ class Nomos:
         G, T = A_cols.shape
         tf_idx = self._tf_indices_
         tf_map = {int(g): pos for pos, g in enumerate(tf_idx)}
-        idx_deltas = {
-            (int(k) if isinstance(k, (int, np.integer)) else self._gene_to_idx_[str(k)]): float(v)
-            for k, v in deltas.items()
-        }
+        if n_steps is not None:
+            if isinstance(n_steps, (bool, np.bool_)) or not isinstance(n_steps, (int, np.integer)) or int(n_steps) < 1:
+                raise ValueError(f"n_steps must be an integer >= 1 (or None for steady-state), got {n_steps!r}.")
+        idx_deltas: Dict[int, float] = {}
+        for k, v in deltas.items():
+            if isinstance(k, (bool, np.bool_)):
+                raise TypeError("Perturbation keys must be gene names (str) or integer column indices, not bool.")
+            if isinstance(k, (int, np.integer)):
+                gi = int(k)
+                if not (0 <= gi < G):
+                    raise IndexError(f"Gene index {gi} out of range for {G} fitted genes.")
+            else:
+                ks = str(k)
+                if ks not in self._gene_to_idx_:
+                    raise KeyError(f"Gene {ks!r} not found in fitted model.")
+                gi = self._gene_to_idx_[ks]
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"Perturbation delta for {k!r} must be finite, got {v!r}.")
+            idx_deltas[gi] = fv
 
         if n_steps is None:
             clamped_t = {tf_map[gi]: dv for gi, dv in idx_deltas.items() if gi in tf_map}
@@ -1452,6 +1623,16 @@ class Nomos:
                     raise KeyError(f"{len(missing)} fitted genes absent from data, e.g. {missing[:5]}")
                 data = data.iloc[:, [idx_map[g] for g in ref]]
         X, _ = _extract_matrix_and_names(data, gene_names=ref, layer=layer)
+        if int(X.shape[1]) != len(ref):
+            raise ValueError(
+                f"Query expression matrix has {int(X.shape[1])} columns, expected {len(ref)} fitted genes."
+            )
+        if sparse.issparse(X):
+            if X.data.size > 0 and not bool(np.isfinite(X.data).all()):
+                raise ValueError("Query expression matrix contains NaN or Inf values.")
+        elif isinstance(X, np.ndarray):
+            if X.size > 0 and not bool(np.isfinite(X).all()):
+                raise ValueError("Query expression matrix contains NaN or Inf values.")
         obs_names = list(data.obs_names) if hasattr(data, "obs_names") else (list(data.index) if isinstance(data.index if hasattr(data, "index") else None, pd.Index) else None)
         return X, obs_names
 
@@ -1482,6 +1663,8 @@ class Nomos:
         for i0 in range(0, n_q, rb):
             i1 = min(n_q, i0 + rb)
             blk = q_view.gpu_chunk_f64(i0, i1, dev)
+            if not bool(torch.isfinite(blk).all().item()):
+                raise ValueError("Query expression matrix contains NaN or Inf values.")
             prof = apply_exposure_link(blk, self._c_link_, self._max_val_)
             tot = prof.abs().sort(dim=1).values.sum(dim=1)
             rates = prof / torch.where(tot > 0, tot, 1.0)[:, None]
@@ -1499,21 +1682,30 @@ class Nomos:
         X, obs_names = self._align_query_data(data, layer=layer)
         n_q = int(X.shape[0])
         names = self.result_.state_names or ["global"]
-        if len(names) <= 1 or self._state_centroids_ is None:
-            return pd.Series([names[0]] * n_q, index=obs_names, name="nomos_state")
         dev = self._resolve_device()
         torch = ops_for(dev)
         act_idx = getattr(self, "_active_idx_", np.arange(int(X.shape[1]), dtype=np.int64))
+        q_view = _ActiveColumnView(X, act_idx)
+        rb = max(1, int(self.chunk_size))
+        if len(names) <= 1 or self._state_centroids_ is None:
+            if n_q > 0 and len(act_idx) > 0:
+                for i0 in range(0, n_q, rb):
+                    i1 = min(n_q, i0 + rb)
+                    blk = q_view.gpu_chunk_f64(i0, i1, dev)
+                    if not bool(torch.isfinite(blk).all().item()):
+                        raise ValueError("Query expression matrix contains NaN or Inf values.")
+                    del blk
+            return pd.Series([names[0]] * n_q, index=obs_names, name="nomos_state")
         cents = self._state_centroids_[:, act_idx]
         c_t = torch.as_tensor(cents.T, dtype=torch.float64, device=dev)
         c_half_sq = torch.as_tensor(0.5 * np.sum(cents * cents, axis=1), dtype=torch.float64, device=dev)
-        q_view = _ActiveColumnView(X, act_idx)
         labels = []
         g_act_len = float(len(act_idx))
-        rb = max(1, int(self.chunk_size))
         for i0 in range(0, n_q, rb):
             i1 = min(n_q, i0 + rb)
             blk = q_view.gpu_chunk_f64(i0, i1, dev)
+            if not bool(torch.isfinite(blk).all().item()):
+                raise ValueError("Query expression matrix contains NaN or Inf values.")
             prof = apply_exposure_link(blk, self._c_link_, self._max_val_)
             tot = prof.abs().sum(dim=1, keepdim=True)
             rt = prof / torch.where(tot > 0, tot, 1.0)
@@ -1529,6 +1721,10 @@ class Nomos:
             raise RuntimeError("Call fit() before save().")
         res = self.result_
         out_path = Path(path)
+        if out_path.name.lower().endswith((".gz", ".tgz")):
+            raise ValueError(
+                f"Nomos.save() writes a ZIP-compressed archive (not gzip); use a '.nomos' or '.zip' path instead of {out_path.name!r}."
+            )
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         def _write_npy(zf: zipfile.ZipFile, name: str, arr: np.ndarray) -> None:

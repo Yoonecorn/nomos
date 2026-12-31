@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw the two nomos benchmark plates from the benchmark results stored beside this script.
+"""Draw the two NOMOS benchmark plates from the benchmark results stored beside this script.
 
 Every plotted value, and every count, mean or win/loss total written on the plates, is
 computed from those files. Headline totals are recomputed from the per-dataset rows and
@@ -9,10 +9,10 @@ finding is checked against the numbers it rests on.
     python3 figures/make_figures.py
 
 reads three files from the folder this script is in and writes the plates there:
-figures_v2110_provenance.json (this release and its paired runs with v2.9.0),
+figures_v2110_provenance.json (NOMOS as measured, on v2.11.0, and its paired runs with v2.9.0),
 figures_v290_provenance.json (all eight v2.9.0 scores to four decimals) and
-figures_v260_provenance.json (every incumbent's scores, and the number of links behind each
-direction score). --data-dir and --out-dir change the folders.
+figures_v260_provenance.json (every incumbent's scores or timeouts, and the number of links
+behind each direction score). --data-dir and --out-dir change the folders.
 
 Writes fig1_nomos_benchmark_plate and fig2_nomos_scaling_calibration as 300-dpi PNG and
 vector PDF. Needs matplotlib and numpy. Text is set in DejaVu Sans, which matplotlib
@@ -42,6 +42,7 @@ PINK, PINK_TXT, ZONE, TRACK = "#F5D5D0", "#8E1F16", "#F7E3DF", "#E9EAEE"
 FS, FS_SMALL, FS_TITLE = 8.4, 7.8, 9.8
 TIE = 0.02  # an accuracy within 2% of the best incumbent counts as a tie
 GiB = 1024  # MiB
+TIME_LIMIT = 600  # seconds of wall time per dataset, set when the incumbents were run; not in the results files, which record only which runs reached it
 
 GROUPS = [
     ("DREAM4, simulated", ["dream4_net1", "dream4_net2", "dream4_net3", "dream4_net4", "dream4_net5"]),
@@ -52,6 +53,7 @@ GROUPS = [
       "papalexi2021_thp1_eccite", "jackson2020_yeast_sc"]),
 ]
 CELLS = GROUPS[2][1]
+CRISPR = ["frangieh2021_melanoma_cite", "replogle2022_k562_essential", "papalexi2021_thp1_eccite"]
 SIMULATED = GROUPS[0][1] + ["dream5_net1_insilico"]
 ECOLI, SCER = r"$\it{E.\/coli}$", r"$\it{S.\/cerevisiae}$"
 ROW = {
@@ -62,7 +64,7 @@ ROW = {
     "replogle2022_k562_essential": "Replogle, K562", "neurips2021_bmmc_multidonor": "NeurIPS, bone marrow",
     "jackson2020_yeast_sc": "Jackson, yeast",
 }
-METHOD = {"CellOracleRidge": "CellOracle ridge"}  # other methods are shown under their own names
+METHOD = {"CellOracleRidge": "Unguided Ridge"}  # plain L2 ridge regression, given no motif or chromatin prior; other methods are shown under their own names
 BMMC, JACKSON, REPLOGLE = "neurips2021_bmmc_multidonor", "jackson2020_yeast_sc", "replogle2022_k562_essential"
 FOLD = [("auprc_ratio", ("AUPRC",)), ("epr", ("overall",)), ("wR_epr", ("per", "regulator")), ("wT_epr", ("per", "target"))]
 FRAC = [("dir_acc", ("Edge", "direction")), ("auroc", ("overall",)), ("wR_auroc", ("per", "regulator")), ("wT_auroc", ("per", "target"))]
@@ -77,7 +79,9 @@ class Results:
         d, p, o = (json.loads((Path(folder) / f"figures_v{v}_provenance.json").read_text()) for v in ("2110", "290", "260"))
         assert (d["version"], d["base_version"], p["version"]) == ("2.11.0", "2.9.0", "2.9.0")
         self.d, self.p = d, p
-        self.name = {"new": "v" + d["version"], "old": "v" + d["base_version"]}
+        self.name = {"new": "NOMOS", "old": "v" + d["base_version"]}
+        self.full = {"new": "NOMOS", "old": f"NOMOS {self.name['old']}"}
+        self.measured = "v" + d["version"]
         self.tag = {"new": "v2110", "old": "v290"}
         rows = d["open13_per_dataset"]
         self.run = {"new": {k: r["v2110"] for k, r in rows.items()}, "old": p["open13_per_dataset"]}
@@ -146,6 +150,9 @@ class Results:
         methods = {frozenset(r["methods"]) for r in self.inc.values()}
         assert len(methods) == 1
         self.n_inc = len(next(iter(methods)))
+        ended = [(m, r) for v in self.inc.values() for m, r in v["methods"].items()]
+        self.timeouts = {m: sum(r["status"] == "timeout" for n, r in ended if n == m) for m in sorted(next(iter(methods)))}
+        assert max(r["wall_sec"] for m, r in ended if r["status"] == "ok") < TIME_LIMIT
         gain = np.mean([self.v("new", k, "epr") - self.best(k, "epr")[1] for k in self.ids])
         assert abs(gain - s["mean_delta_epr_vs_best_inc"]) < 2e-4
 
@@ -182,6 +189,12 @@ def mib(v):
 
 def some(n, one, many):
     return f"{n} {one if n == 1 else many}"
+
+
+def listed(items):
+    """a, b and c"""
+    *first, last = map(str, items)
+    return f"{', '.join(first)} and {last}"
 
 
 def signed(x, digits=None):
@@ -304,6 +317,11 @@ def bars(pg, x, y, w, rows, unit, top, line=0):
     return ax
 
 
+def measured_on(pg, R, x):
+    """The version behind the NOMOS values, in small type at the foot of a plate."""
+    pg.text(x, pg.h - 0.1, f"NOMOS values were measured on {R.measured}.", fontsize=7.2, color=MUTED)
+
+
 # ---------------------------------------------------------------- figure 1
 
 def fig1_means(pg, R, x, y, w, unit=0.2):
@@ -311,7 +329,7 @@ def fig1_means(pg, R, x, y, w, unit=0.2):
     lab, gap = 1.12, 0.16
     cw = (w - lab) / 4
     T = pg.canvas(x, y, w, 3 * unit)
-    for i, (r, name) in enumerate((("inc", "Best incumbent"), ("old", f"nomos {R.name['old']}"), ("new", f"nomos {R.name['new']}"))):
+    for i, (r, name) in enumerate((("inc", "Best incumbent"), ("old", R.full["old"]), ("new", R.full["new"]))):
         T.text(lab - 0.08, (i + 0.5) * unit, name, ha="right", va="center_baseline", fontsize=FS, color=TONE[r], fontweight="bold" if r == "new" else "normal")
     top = {m: np.mean([R.best(k, m)[1] for k in R.ids]) for m in SCORES}
     for j, (m, name, sub, lim, ticks) in enumerate((("epr", "Early precision ratio", "fold over random", (0, 17.4), (0, 5, 10, 15)),
@@ -541,7 +559,7 @@ def fig1_scores(pg, R, x, y, w, unit=0.212):
     ax.plot([0, w], [yy] * 2, color=RULE, lw=0.8)
     for r in ("inc", "old", "new"):
         bold = "bold" if r == "new" else "normal"
-        ax.text(lab - 0.08, yy + unit / 2 + 0.02, "Best incumbent" if r == "inc" else f"nomos {R.name[r]}", ha="right", va="center_baseline", fontsize=FS, color=TONE[r], fontweight=bold)
+        ax.text(lab - 0.08, yy + unit / 2 + 0.02, "Best incumbent" if r == "inc" else R.full[r], ha="right", va="center_baseline", fontsize=FS, color=TONE[r], fontweight=bold)
         for m, _, x0, rel in cols:
             v = np.mean([R.best(k, m)[1] for k in R.ids]) if r == "inc" else R.mean(r, m)
             ax.text(x0 + 0.44 + (0 if rel else 0.03), yy + unit / 2 + 0.02, f"{v:.{2 if rel else 4}f}", ha="right", va="center_baseline", fontsize=7.6, color=TONE[r], fontweight=bold)
@@ -564,14 +582,19 @@ def fig1_scores(pg, R, x, y, w, unit=0.212):
 
 
 def make_fig1(R):
-    pg = Page(9.0, 19.18)
+    pg = Page(9.0, 19.96)
     x, W = 0.14, 9.0 - 0.28
-    pg.text(x, 0.3, f"nomos {R.name['new']} ranks true regulatory links higher, most of all in single-cell data", fontsize=13, fontweight="bold")
-    pg.key(x + 0.01, 0.57, [(m_new, f"nomos {R.name['new']}", NEW), (m_old, f"nomos {R.name['old']}", OLD_TXT),
+    pg.text(x, 0.3, f"NOMOS ranks true regulatory links higher, on average, than the best of {R.n_inc} incumbents", fontsize=13, fontweight="bold")
+    pg.key(x + 0.01, 0.57, [(m_new, R.full["new"], NEW), (m_old, R.full["old"], OLD_TXT),
                             (m_inc, "best incumbent per dataset", INC_TXT), (m_rest, f"other incumbents ({R.n_inc} in all; some timed out)", MUTED)], gap=0.2)
-    gain = {name: np.mean([R.v("new", k, "epr") / R.v("old", k, "epr") for k in keys]) for name, keys in GROUPS}
-    assert max(gain, key=gain.get) == GROUPS[2][0]
-    a = fig1_means(pg, R, x, 1.86, W)
+    slow = sorted((m for m, n in R.timeouts.items() if n), key=lambda m: -R.timeouts[m])
+    one, every = ([R.v("new", k, m) for k in CRISPR] for m in ("wT_auroc", "auroc"))
+    assert len(slow) == 3 and max(one) < 0.6 and min(every) > 0.85
+    for i, line in enumerate((f"Run on CPUs, {listed(slow)} have no score on {listed(R.timeouts[m] for m in slow)} of the {len(R.ids)} datasets, where they reached a {TIME_LIMIT} s time limit.",
+                              f"On the {len(CRISPR)} CRISPR screens ({', '.join(R.short(k).split(',')[0] for k in CRISPR)}), overall scores largely reflect each target gene's expression level and variance: within one target,",
+                              f"ranking regulators is near chance, AUROC {min(one):.2f} to {max(one):.2f}, against {min(every):.2f} to {max(every):.2f} over all links (panel F).")):
+        pg.text(x, 0.84 + 0.155 * i, line, fontsize=FS_SMALL, color=MUTED)
+    a = fig1_means(pg, R, x, 2.4, W)
     b = fig1_datasets(pg, R, x, a + 1.32)
     wl, y2 = 4.62, b + 1.62
     c = fig1_cells(pg, R, x, y2, wl)
@@ -579,7 +602,8 @@ def make_fig1(R):
     xr = x + wl + 0.34
     e = fig1_direction(pg, R, xr, y2, x + W - xr)
     f = fig1_scores(pg, R, x, max(d, e) + 1.02, W)
-    assert f < pg.h - 0.05, (a, b, c, d, e, f, pg.h)
+    assert f < pg.h - 0.28, (a, b, c, d, e, f, pg.h)
+    measured_on(pg, R, x)
     return pg.fig
 
 
@@ -635,7 +659,7 @@ def fig2_gpu(pg, R, x, y, w):
     d = dict(R.d["paired_l4_scaling_nvml"])
     earlier = [float(v) for v in re.search(r"earlier paired 1M run: v2\.9\.0 ([\d.]+) s vs v2\.11\.0 ([\d.]+) s", d.pop("workload_note")).groups()]
     sets = {"wide_5k_36601": "5,000 cells \u00d7 36,601 genes", "tall_1m_2000": "1,000,000 cells \u00d7 2,000 genes"}
-    kinds = [("fit_s", "Fit time (s)", seconds), ("host_peak_mib", "Host memory (MiB)", mib), ("vram_peak_mib", "GPU memory (MiB)", mib), ("dev_peak_mib", "\u2026 held by nomos", lambda v: f"{v:,.1f}")]
+    kinds = [("fit_s", "Fit time (s)", seconds), ("host_peak_mib", "Host memory (MiB)", mib), ("vram_peak_mib", "GPU memory (MiB)", mib), ("dev_peak_mib", "\u2026 held by NOMOS", lambda v: f"{v:,.1f}")]
     assert set(d) == set(sets) and not any(r["calls"] for v in d.values() for r in v.values())
     pair = lambda k, f: (d[k][R.tag["old"]][f], d[k][R.tag["new"]][f])
     total = tuple(R.d["open13_summary"]["paired_l4_sequential_wall_s"][R.tag[r]] for r in ("old", "new"))
@@ -879,7 +903,7 @@ def fig2_norman(pg, R, x, y, w, unit=0.2):
 
 
 def fig2_settings(pg, R, x, y, w, h=0.98, gap=0.24):
-    """H: early precision and AUPRC when each setting of the new release is halved or doubled."""
+    """H: early precision and AUPRC when each of six internal terms is halved or doubled."""
     d = R.d["sensitivity_0.5x_2x_sweep"]
     cols = [("Components used to\nfind cell types", "r_sub_8_0.5x", "r_sub_32_2x"), ("Weight of shared\nco-expression", "m2_wco_0.25_0.5x", "m2_wco_1.00_2x"),
             ("Cap on scaling\nof targets", "m3_ctcap_0.5x", "m3_ctcap_2x"), ("Exponent on regulator\nreliability", "m3_etf_pow1_0.5x", "m3_etf_pow4_2x"),
@@ -913,17 +937,17 @@ def fig2_settings(pg, R, x, y, w, h=0.98, gap=0.24):
                 ax.set_ylabel(label, labelpad=2)
     mark = lambda color, shape: lambda ax, a, b: ax.plot([a - 0.9, a, a + 0.9], [b] * 3, color=color, lw=1.5, marker=shape, ms=4.6, markevery=[1], mec="white", mew=0.4, clip_on=False)
     pg.key(x + x0, y - 0.47, [(mark(c, s), R.short(k), c) for _, k, c, s in sets], gap=0.24)
-    pg.title(x, y - 1.02, "H", f"With any of {len(cols)} settings halved or doubled, early precision and AUPRC still beat {R.name['old']}",
-             f"One setting changed at a time, against the released one (1\u00d7), on three single-cell sets; open marks show where {R.name['old']} stands. Early precision",
-             f"moves by up to {worst['epr']:.1f}% and AUPRC by up to {worst['apr']:.1f}%. Points are shifted sideways so that all show.")
+    pg.title(x, y - 1.02, "H", f"Halving or doubling any of {len(cols)} internal terms moves early precision by up to {worst['epr']:.1f}%, AUPRC by up to {worst['apr']:.1f}%",
+             f"0.5\u00d7 and 2\u00d7 sensitivity, one term at a time against its default (1\u00d7), tested on these {len(sets)} single-cell sets only. Open marks show each set",
+             f"on {R.name['old']}; its tested points all stay above that mark. Points are shifted sideways so that all show.")
     return y + len(kinds) * h + gap + 0.24
 
 
 def make_fig2(R):
-    pg = Page(9.0, 17.6)
+    pg = Page(9.0, 17.86)
     x, W = 0.14, 9.0 - 0.28
-    pg.text(x, 0.3, f"nomos {R.name['new']}: what the added accuracy costs, and what holds", fontsize=13, fontweight="bold")
-    pg.key(x + 0.01, 0.57, [(m_new, f"nomos {R.name['new']}", NEW), (m_old, f"nomos {R.name['old']}", OLD_TXT)], gap=0.2)
+    pg.text(x, 0.3, f"NOMOS since {R.name['old']}: what the added accuracy costs, and what holds", fontsize=13, fontweight="bold")
+    pg.key(x + 0.01, 0.57, [(m_new, R.full["new"], NEW), (m_old, R.full["old"], OLD_TXT)], gap=0.2)
     wl, wr = 4.34, 4.0
     xr = x + W - wr
     a = fig2_cpu(pg, R, x, 1.86, 4.12)
@@ -936,7 +960,8 @@ def make_fig2(R):
     f = fig2_artifacts(pg, R, xr, y3, wr)
     g = fig2_norman(pg, R, xr, f + 1.16, wr)
     h = fig2_settings(pg, R, x, max(e, g) + 1.34, W)
-    assert h < pg.h - 0.05, (a, b, c, d, e, f, g, h, pg.h)
+    assert h < pg.h - 0.28, (a, b, c, d, e, f, g, h, pg.h)
+    measured_on(pg, R, x)
     return pg.fig
 
 
