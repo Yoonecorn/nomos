@@ -1,5 +1,7 @@
 # NOMOS
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 [PyPI](https://pypi.org/project/nomos-grn/) · [Changelog](https://raw.githubusercontent.com/openevidence/nomos/main/CHANGELOG.md) · [MIT License](https://raw.githubusercontent.com/openevidence/nomos/main/LICENSE)
 
 **NOMOS** infers directed, signed gene regulatory networks with finite-sample false discovery control from bulk or single-cell expression data, with zero tuning knobs.
