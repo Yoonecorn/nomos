@@ -1,5 +1,46 @@
 import numpy as np
-from sklearn.metrics import average_precision_score, roc_auc_score
+try:
+    from sklearn.metrics import average_precision_score, roc_auc_score
+except ImportError:
+    def average_precision_score(y_true, y_score) -> float:
+        """Exact tie-aware step-function average precision matching scikit-learn without sklearn installed."""
+        yt = np.asarray(y_true, dtype=np.float64).ravel()
+        ys = np.asarray(y_score, dtype=np.float64).ravel()
+        n_pos = float(yt.sum())
+        if n_pos <= 0.0:
+            return 0.0
+        order = np.argsort(-ys, kind="mergesort")
+        ys_s = ys[order]
+        yt_s = yt[order]
+        distinct = np.flatnonzero(np.diff(ys_s))
+        thresh_idx = np.concatenate([distinct, [ys_s.size - 1]])
+        tps = np.cumsum(yt_s)[thresh_idx]
+        fps = (1.0 + thresh_idx) - tps
+        prec = tps / (tps + fps)
+        rec = tps / n_pos
+        d_rec = np.diff(np.concatenate([[0.0], rec]))
+        return float(np.sum(d_rec * prec))
+
+    def roc_auc_score(y_true, y_score) -> float:
+        """Exact tie-averaged Mann-Whitney AUROC matching scikit-learn without sklearn installed."""
+        yt = np.asarray(y_true, dtype=np.bool_).ravel()
+        ys = np.asarray(y_score, dtype=np.float64).ravel()
+        n_pos = int(yt.sum())
+        n_neg = int(yt.size - n_pos)
+        if n_pos == 0 or n_neg == 0:
+            return float("nan")
+        order = np.argsort(ys, kind="mergesort")
+        ys_s = ys[order]
+        n = ys_s.size
+        # Tie-averaged 1-based ranks
+        change = np.concatenate([[True], ys_s[1:] != ys_s[:-1], [True]])
+        idx = np.flatnonzero(change)
+        ranks_s = np.empty(n, dtype=np.float64)
+        for a, b in zip(idx[:-1], idx[1:]):
+            ranks_s[a:b] = 0.5 * (a + 1 + b)
+        ranks = np.empty(n, dtype=np.float64)
+        ranks[order] = ranks_s
+        return float((ranks[yt].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
 def evaluate_directed_grn(

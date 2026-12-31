@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.13.0 (2026-12-30)
+
+Workflow ergonomics, multi-core whole-transcriptome CPU scaling, unified zero-histogram all-cell streaming, and public benchmark reproduction.
+
+- **Multi-core whole-transcriptome CPU scaling:** Raised the CPU tile budget to 64 MiB (`tile_rows(20,000) == 419`, `tile_rows(30,000) == 279`), added explicit `n_threads` control on `Nomos(...)` and `nomos.fit(...)` scoping both BLAS and Python thread pools with byte-bounded parallel reductions and worker `ContextVar` isolation, added a non-negative sparse algebraic dispersion pass, and parallelized the matrix-free `w_multi` kernel (`100,000 x 20,000` sparse CSR on 90 physical cores: `648.8s` at 16 threads -> `307.0s` at 64 threads, `2.11x` end-to-end, `2.88x` Gram `dsyrk`, `2.82x` `multi_w`, `max |dW| = 2.92e-10`; `10,000 x 2,000` 16-thread CPU `11.76s -> 10.04s`).
+- **Zero-materialization backed AnnData streaming:** `groupby` and `perturbation_key` stream through lazy `_RowSubsetView` slices on `backed="r"` `.h5ad` files (`dense`, `csr`, `csc`) with exact slice, scalar, boolean-mask, and contiguous-run fallback indexing.
+- **Modern SciPy `csr_array` / `csc_array` support:** `scipy.sparse.csr_array` and `csc_array` take the exact zero-copy CSR streaming fast path (`0.0` drift vs `csr_matrix`).
+- **Calibrated per-state `groupby` FDR control:** `groupby` with `compute_fdr=True` computes per-state empirical-Bayes e-values (`float64`) and BH q-values (`state_qvalues`, `state_evalues`, `state_selected`) and exposes `cell_state_regulons(state, fdr=0.05)` with zero false discoveries on null states.
+- **Compact `AnnData` round-trip and `save`/`load` persistence:** `result.to_anndata(adata)` stores compact sparse CSR matrices (`weights`, `qvalues`, `float64` `evalues`, `selected`) plus an HDF5-safe `edges` table in `adata.uns["nomos"]` and writes per-cell TF activity to `adata.obsm["X_nomos_activity"]`; `Nomos.save()` / `GRNResult.save()` and `Nomos.load()` persist and reload fitted models cleanly (`0.0` drift, `FileNotFoundError` on missing paths, `ValueError` on corrupt archives).
+- **Bundled human & mouse TF catalogs:** Added curated human (Lambert et al., *Cell* 2018 v1.01, 1,639 HGNC symbols + Ensembl IDs) and mouse (cisTarget/MGI, 1,860 symbols) catalogs via `nomos.load_tf_names("human"|"mouse")` and `tf_names="human"|"mouse"`, with automatic catalog matching when `tf_names=None` on `G > 4,096` panels.
+- **Unified zero-histogram all-cell streaming (CPU & native CUDA):** Replaced `4,096`-bin norm-sorted averaging and `1,024`-row Box-Cox truncation with a single shift-, scale-, and outlier-invariant `_UnifiedProfileSource` streaming architecture using exact all-cell causal directionality, exact per-gene Box-Cox/median/moments, exact order-statistic Van der Waerden knots, overflow-safe `apply_exposure_link_np`, and GPU-resident `_GramBuf` accumulation (verified live on NVIDIA L4 zero-PyTorch native CUDA with `<= 8.5e-14` CPU parity and `0` flips across wide dual, Box-Cox, log-link, and 20k-cell CSR panels) — zero accuracy regression across DREAM4, DREAM5, and 44k-cell Jackson yeast scRNA and zero false calls across all 5 null classes.
+- **Public reproducibility script:** Added `benchmarks/reproduce.py` (`--quick` requiring zero extra dependencies beyond base `nomos-grn`, and `--all --data-dir ./data`) linked from `README.md`.
+
 ## [2.11.2] - 2026-12-29
 
 ### Summary

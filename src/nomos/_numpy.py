@@ -7,6 +7,12 @@ initialized. Exports are ordinary NumPy arrays at every public boundary.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
+import builtins
+import ctypes
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -429,19 +435,27 @@ def masked_quantiles(values, selected, levels):
     a = np.asarray(values)
     ids = np.flatnonzero(selected)
     out = np.empty((len(levels), len(ids)), dtype=float64)
-    step = tile_rows(a.shape[1])
-    for i in range(0, len(ids), step):
-        x = a[ids[i:i+step]]
+    if ids.size == 0:
+        return out
+    workers = active_threads()
+    step = max(1, min(tile_rows(a.shape[1]), (len(ids) + workers - 1) // max(workers, 1)))
+    panels = [range(i, min(len(ids), i + step)) for i in range(0, len(ids), step)]
+
+    def _one(rng_i):
+        i0, i1 = rng_i.start, rng_i.stop
+        x = a[ids[i0:i1]]
         mask = ~np.isnan(x)
         counts = mask.sum(axis=1)
         for n in np.unique(counts):
             take = np.flatnonzero(counts == n)
             if n:
                 observed = x[take][mask[take]].reshape(-1, n)
-                out[:, i + take] = np.quantile(observed, levels, axis=1,
+                out[:, i0 + take] = np.quantile(observed, levels, axis=1,
                                                 overwrite_input=True)
             else:
-                out[:, i + take] = np.nan
+                out[:, i0 + take] = np.nan
+
+    parallel_columns(_one, panels)
     return out
 
 
@@ -455,10 +469,16 @@ def normal_scores(x):
     n, g = x.shape
     table = _normal_score_table(n)
     out = np.empty((n, g), dtype=float64)
+    if n == 0 or g == 0:
+        return _array(out)
     positions = np.arange(n)
-    width = tile_rows(n)
-    for start in range(0, g, width):
-        sl = slice(start, start + width)
+    workers = active_threads()
+    # Keep per-worker working set cache-friendly while filling all active threads
+    l2_cols = max(1, (2 * 1024 * 1024) // (max(n, 1) * float64.itemsize * 4))
+    width = max(1, min(l2_cols, (g + workers - 1) // max(workers, 1)))
+    panels = [slice(start, min(g, start + width)) for start in range(0, g, width)]
+
+    def _one(sl):
         v = np.asarray(x[:, sl]).T
         order = np.argsort(v, axis=1)
         z = np.take_along_axis(v, order, axis=1)
@@ -470,6 +490,8 @@ def normal_scores(x):
         hi[:, :-1] = np.where(diff, positions[:-1], n-1)
         np.minimum.accumulate(hi[:, ::-1], axis=1, out=hi[:, ::-1])
         np.put_along_axis(out[:, sl].T, order, table[lo+hi], axis=1)
+
+    parallel_columns(_one, panels)
     return _array(out)
 
 
@@ -738,24 +760,145 @@ def exposure_masses(n, g, source, maximum, c_max):
     return masses
 
 
-def parallel_columns(fn, panels):
-    """Visit disjoint column intervals, returning results in input order.
+_THREAD_LIMIT: ContextVar[int | None] = ContextVar("_nomos_thread_limit", default=None)
+_THREAD_POOL: ContextVar[list | None] = ContextVar("_nomos_thread_pool", default=None)
 
-    These kernels use ufuncs and reductions but never invoke threaded BLAS.
-    Respect the same CPU affinity and thread limits as the rest of the fit.
-    """
-    from concurrent.futures import ThreadPoolExecutor
-    import os
-    cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
-    workers = min(cpu, len(panels))
+
+def active_threads() -> int:
+    """Resolve effective CPU worker count from active n_threads scope, affinity, and env limits."""
+    explicit = _THREAD_LIMIT.get()
+    if explicit is not None:
+        return max(1, int(explicit))
+    cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    workers = max(1, int(cpu))
     for k in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
         limit = os.environ.get(k, '')
         if limit.isdecimal() and int(limit) > 0:
             workers = min(workers, int(limit))
+    return max(1, workers)
+
+
+def _ctypes_blas_set_threads(n: int):
+    """Zero-dependency Linux fallback to set/restore OpenBLAS and MKL thread counts when threadpoolctl is absent."""
+    saved = []
+    paths = set()
+    try:
+        with open("/proc/self/maps", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                parts = line.strip().split()
+                if len(parts) >= 6:
+                    p = parts[-1]
+                    low = os.path.basename(p).lower()
+                    if ".so" in low and ("openblas" in low or "mkl_rt" in low or "blis" in low):
+                        paths.add(p)
+    except OSError:
+        return saved
+    for p in sorted(paths):
+        try:
+            lib = ctypes.CDLL(p)
+        except OSError:
+            continue
+        for get_name, set_name in (
+            ("scipy_openblas_get_num_threads64_", "scipy_openblas_set_num_threads64_"),
+            ("scipy_openblas_get_num_threads", "scipy_openblas_set_num_threads"),
+            ("openblas_get_num_threads", "openblas_set_num_threads"),
+            ("MKL_Get_Max_Threads", "MKL_Set_Num_Threads"),
+        ):
+            getter = getattr(lib, get_name, None)
+            setter = getattr(lib, set_name, None)
+            if getter is not None and setter is not None:
+                try:
+                    getter.restype = ctypes.c_int
+                    setter.argtypes = [ctypes.c_int]
+                    prev = int(getter())
+                    if prev > 0:
+                        setter(int(n))
+                        saved.append((setter, prev))
+                except Exception:
+                    pass
+                break
+    return saved
+
+
+@contextmanager
+def thread_scope(n_threads: int | None = None):
+    """Scope CPU worker pool and BLAS thread counts cleanly for the duration of a NOMOS call."""
+    if n_threads is not None:
+        if isinstance(n_threads, (builtins.bool, np.bool_)):
+            raise TypeError("n_threads must be a positive integer or None, not bool.")
+        n_int = int(n_threads)
+        if n_int <= 0:
+            raise ValueError("n_threads must be a positive integer.")
+    else:
+        n_int = None
+
+    tok_lim = _THREAD_LIMIT.set(n_int) if n_int is not None else None
+    pool_box: list = [None]
+    tok_pool = _THREAD_POOL.set(pool_box)
+
+    tpc_ctx = None
+    ctypes_saved = []
+    if n_int is not None:
+        try:
+            from threadpoolctl import threadpool_limits
+            tpc_ctx = threadpool_limits(limits=n_int)
+            tpc_ctx.__enter__()
+        except Exception:
+            tpc_ctx = None
+            ctypes_saved = _ctypes_blas_set_threads(n_int)
+    try:
+        yield
+    finally:
+        if pool_box[0] is not None:
+            pool_box[0].shutdown(wait=True)
+            pool_box[0] = None
+        _THREAD_POOL.reset(tok_pool)
+        if tpc_ctx is not None:
+            try:
+                tpc_ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+        for setter, prev in ctypes_saved:
+            try:
+                setter(prev)
+            except Exception:
+                pass
+        if tok_lim is not None:
+            _THREAD_LIMIT.reset(tok_lim)
+
+
+def parallel_columns(fn, panels):
+    """Visit disjoint column or row intervals, returning results in exact input order.
+
+    These kernels use ufuncs and reductions but never invoke threaded BLAS.
+    Respect the same CPU affinity and thread limits as the rest of the fit.
+    """
+    n_p = len(panels)
+    if n_p == 0:
+        return []
+    workers = min(active_threads(), n_p)
     if workers <= 1:
         return list(map(fn, panels))
+    def _run_leaf(panel):
+        tok_lim = _THREAD_LIMIT.set(1)
+        tok_pool = _THREAD_POOL.set(None)
+        try:
+            return fn(panel)
+        finally:
+            _THREAD_POOL.reset(tok_pool)
+            _THREAD_LIMIT.reset(tok_lim)
+
+    pool_box = _THREAD_POOL.get()
+    if pool_box is not None:
+        pool = pool_box[0]
+        if pool is None or pool._max_workers < workers:
+            if pool is not None:
+                pool.shutdown(wait=True)
+            pool = ThreadPoolExecutor(max_workers=active_threads())
+            pool_box[0] = pool
+        return list(pool.map(_run_leaf, panels))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(fn, panels))
+        return list(pool.map(_run_leaf, panels))
 
 
 def regulator_moments(is_gram, matrix, active, tf):
@@ -821,42 +964,74 @@ def gram_full(out):
 def incidence_factors(log_l, mask, columns):
     """Column likelihoods for the Jeffreys update, plus the zero log null."""
     u = np.asarray(log_l)
+    m_arr = np.asarray(mask)
     idx = np.asarray(columns)
     a = np.empty((len(idx), len(u) + 1), dtype=float64)
-    step = tile_rows(a.shape[1])
-    for j in range(0, len(a), step):
-        part = a[j:j+step]
-        k = idx[j:j+step]
+    if len(a) == 0:
+        return _array(a.T)
+    workers = active_threads()
+    step = max(1, min(tile_rows(a.shape[1]), (len(a) + workers - 1) // max(workers, 1)))
+    panels = [slice(j, min(len(a), j + step)) for j in range(0, len(a), step)]
+
+    def _one(sl):
+        part = a[sl]
+        k = idx[sl]
         part[:, :-1] = u[:, k].T
         part[:, -1] = 0.
         part -= part.max(axis=1, keepdims=True)
         np.exp(part, out=part)
-        np.copyto(part[:, :-1], 0., where=~np.asarray(mask)[:, k].T)
+        np.copyto(part[:, :-1], 0., where=~m_arr[:, k].T)
+
+    parallel_columns(_one, panels)
     return _array(a.T)
 
 
 def tile_rows(g):
-    # Bound each live double-precision cell-by-gene tile to 2 MiB (one
-    # large host page), or a single row if the input is wider than that.
-    return max(1, (2 * 1024 * 1024) // (max(g, 1) * float64.itemsize))
+    # Bound each live double-precision cell-by-gene tile to a 64 MiB working set
+    # so whole-transcriptome panels (20k-32k genes) keep >=256 rows per tile for
+    # multi-core BLAS saturation while keeping host scratch strictly bounded.
+    return max(1, (64 * 1024 * 1024) // (max(int(g), 1) * float64.itemsize))
 
 
 def stratum_sum(out, labels, indptr, indices, values):
-    """O(nnz) sparse histogram by stratum; no row permutation of all data."""
+    """O(nnz) sparse histogram by stratum, parallelized over disjoint output strata."""
     from scipy.sparse import csr_matrix
     values, rows = np.asarray(values), np.asarray(labels)
     n, g = len(rows), out.shape[1]
+    if n == 0 or g == 0:
+        return
     src = csr_matrix((values, indices, indptr), shape=(n, g), copy=False)
     order = np.argsort(rows, kind='stable')
     bins = rows[order]
-    for start in range(0, n, tile_rows(g)):
-        sl = slice(start, start + tile_rows(g))
-        x = src[order[sl]]
-        b = bins[sl]
-        ids = np.r_[0, 1+np.flatnonzero(b[1:] != b[:-1])]
-        edges = x.indptr[np.r_[ids, len(b)]]
-        for i, l, r in zip(ids, edges, edges[1:]):
-            out[b[i]] += np.bincount(x.indices[l:r], weights=x.data[l:r], minlength=g)
+    starts = np.r_[0, 1 + np.flatnonzero(bins[1:] != bins[:-1])]
+    ends = np.r_[starts[1:], n]
+    n_bins = len(starts)
+    workers = min(active_threads(), n_bins)
+    if workers <= 1:
+        step = max(256, tile_rows(g))
+        for a0, a1 in zip(starts, ends):
+            b_id = int(bins[a0])
+            for s in range(a0, a1, step):
+                x = src[order[s:min(a1, s + step)]]
+                if x.nnz:
+                    out[b_id] += np.bincount(x.indices, weights=x.data, minlength=g)
+        return
+    # Partition unique strata into contiguous groups so each worker owns strictly disjoint out[b] rows (0-ULP exact!)
+    grp_edges = np.linspace(0, n_bins, workers + 1, dtype=np.int64)
+    panels = [(int(grp_edges[k]), int(grp_edges[k + 1])) for k in range(workers) if grp_edges[k] < grp_edges[k + 1]]
+    step = max(256, tile_rows(g))
+
+    def _one(bounds):
+        g0, g1 = bounds
+        for idx_b in range(g0, g1):
+            a0, a1 = int(starts[idx_b]), int(ends[idx_b])
+            b_id = int(bins[a0])
+            for s in range(a0, a1, step):
+                x = src[order[s:min(a1, s + step)]]
+                if x.nnz:
+                    out[b_id] += np.bincount(x.indices, weights=x.data, minlength=g)
+
+    parallel_columns(_one, panels)
 
 
 def cache_nonzeros(view):
@@ -921,23 +1096,64 @@ class CSRBlocks:
                    self.indices[nnz], np.asarray(self.link(block)))
             first = stop
 
+    def _row_slices(self):
+        """Deterministic thread-count-independent row slices for exact parallel reductions."""
+        if self.n == 0:
+            return []
+        # Target ~128 deterministic blocks (or fewer for small N) independent of active_threads()
+        step = max(256, min(4096, (self.n + 127) // 128))
+        return [slice(i, min(self.n, i + step)) for i in range(0, self.n, step)]
+
     def moments(self, divisor):
+        div = np.asarray(divisor, dtype=float64)
+        slices = self._row_slices()
+        if not slices:
+            z = np.zeros(self.g, dtype=float64)
+            return _array(z.copy()), _array(z.copy()), _array(z.copy())
+
+        def _one(rows):
+            p0, p1 = int(self.indptr[rows.start]), int(self.indptr[rows.stop])
+            if p1 == p0:
+                return None
+            ptr = self.indptr[rows.start : rows.stop + 1] - p0
+            cols = self.indices[p0:p1]
+            vals = np.asarray(self.link(_array(np.asarray(self.values[p0:p1], dtype=float64))), dtype=float64)
+            rates = vals / np.repeat(div[rows], np.diff(ptr))
+            return (
+                np.bincount(cols, weights=rates, minlength=self.g),
+                np.bincount(cols, weights=np.abs(rates), minlength=self.g),
+                np.bincount(cols, weights=rates * rates, minlength=self.g),
+            )
+
+        parts = parallel_columns(_one, slices)
         s1, sa, s2 = np.zeros((3, self.g), dtype=float64)
-        for rows, ptr, cols, values in self.blocks():
-            rates = values / np.repeat(np.asarray(divisor[rows]), np.diff(ptr))
-            s1 += np.bincount(cols, weights=rates, minlength=self.g)
-            sa += np.bincount(cols, weights=np.abs(rates), minlength=self.g)
-            s2 += np.bincount(cols, weights=rates * rates, minlength=self.g)
+        for item in parts:
+            if item is not None:
+                s1 += item[0]
+                sa += item[1]
+                s2 += item[2]
         return _array(s1), _array(sa), _array(s2)
 
     def abs_mv(self, weights):
         out = np.zeros(self.n, dtype=float64)
-        w = np.asarray(weights)
-        for rows, ptr, cols, values in self.blocks():
+        w = np.asarray(weights, dtype=float64)
+        slices = self._row_slices()
+        if not slices:
+            return _array(out)
+
+        def _one(rows):
+            p0, p1 = int(self.indptr[rows.start]), int(self.indptr[rows.stop])
+            if p1 == p0:
+                return
+            ptr = self.indptr[rows.start : rows.stop + 1] - p0
             nz = ptr[:-1] != ptr[1:]
             if np.any(nz):
-                data = np.abs(values) * w[cols]
+                cols = self.indices[p0:p1]
+                vals = np.asarray(self.link(_array(np.asarray(self.values[p0:p1], dtype=float64))), dtype=float64)
+                data = np.abs(vals) * w[cols]
                 out[rows][nz] = np.add.reduceat(data, ptr[:-1][nz])
+
+        parallel_columns(_one, slices)
         return _array(out)
 
 
@@ -1035,21 +1251,49 @@ class SparseRows:
                                   minlength=self.shape[1]).astype(dtype, copy=False))
 
 
+def _parallel_unary(x, fn_slice):
+    a = np.asarray(x)
+    if a.flags.c_contiguous:
+        order = "C"
+    elif a.flags.f_contiguous:
+        order = "F"
+    else:
+        a = np.ascontiguousarray(a)
+        order = "C"
+    out = np.empty(a.shape, dtype=a.dtype, order=order)
+    src_f = a.ravel(order=order)
+    dst_f = out.ravel(order=order)
+    workers = min(active_threads(), max(1, src_f.size // 262_144))
+    if workers <= 1:
+        fn_slice(src_f, dst_f)
+        return _array(out)
+    n_el = src_f.size
+    step = (n_el + workers - 1) // workers
+    panels = [slice(i, min(n_el, i + step)) for i in range(0, n_el, step)]
+    parallel_columns(lambda sl: fn_slice(src_f[sl], dst_f[sl]), panels)
+    return _array(out)
+
+
 def signed_sqrt(x):
     if isinstance(x, SparseRows):
         return x.with_values(signed_sqrt(x.values))
-    y = np.abs(x)
-    np.sqrt(y, out=y)
-    return np.copysign(y, x, out=y)
+    def _op(src, dst):
+        np.abs(src, out=dst)
+        np.sqrt(dst, out=dst)
+        np.copysign(dst, src, out=dst)
+    return _parallel_unary(x, _op)
 
 
 def signed_log1p(x, scale):
     if isinstance(x, SparseRows):
         return x.with_values(signed_log1p(x.values, scale))
-    y = np.abs(x)
-    y *= scale
-    np.log1p(y, out=y)
-    return np.copysign(y, x, out=y)
+    sc = float(scale)
+    def _op(src, dst):
+        np.abs(src, out=dst)
+        dst *= sc
+        np.log1p(dst, out=dst)
+        np.copysign(dst, src, out=dst)
+    return _parallel_unary(x, _op)
 
 
 def add_product(dst, left, right, alpha=1.):
@@ -1083,12 +1327,29 @@ class ResidualPanels:
     def project(self, start, sources):
         m, g = sources[0].shape
         work = self.work[:, :m]
-        for a, x in zip(work, sources):
-            if isinstance(x, SparseRows):
-                a.fill(0.)
-                a.ravel()[x.index[1]] = x.values
-            else:
-                a[:] = x
+        workers = min(active_threads(), max(1, (m * g) // 262_144))
+        if workers > 1 and m >= 4:
+            step = max(1, (m + workers - 1) // workers)
+            bands = [slice(r0, min(m, r0 + step)) for r0 in range(0, m, step)]
+            def _fill(band):
+                r0, r1 = band.start, band.stop
+                for a, x in zip(work, sources):
+                    if isinstance(x, SparseRows):
+                        sub_a = a[r0:r1]
+                        sub_a.fill(0.)
+                        p0, p1 = int(x.ptr[r0]), int(x.ptr[r1])
+                        if p1 > p0:
+                            sub_a.ravel()[x.index[1][p0:p1] - r0 * g] = x.values[p0:p1]
+                    else:
+                        a[r0:r1] = x[r0:r1]
+            parallel_columns(_fill, bands)
+        else:
+            for a, x in zip(work, sources):
+                if isinstance(x, SparseRows):
+                    a.fill(0.)
+                    a.ravel()[x.index[1]] = x.values
+                else:
+                    a[:] = x
         for index, basis, moments in self.blocks:
             if self.common:
                 b = basis[start:start+m]
@@ -1102,7 +1363,13 @@ class ResidualPanels:
                 b = basis[lo:hi]
                 for a, v in zip(work, moments):
                     a[idx] -= gemm(b, v)
-        work[3] *= self.detection
+        if workers > 1:
+            step = max(1, (m + workers - 1) // workers)
+            bands = [slice(r0, min(m, r0 + step)) for r0 in range(0, m, step)]
+            det = self.detection
+            parallel_columns(lambda band: work[3, band].__imul__(det), bands)
+        else:
+            work[3] *= self.detection
         return tuple(map(_array, work))
 
 
@@ -1122,8 +1389,8 @@ class LogGram:
     def standardize(self, mu, inv_std):
         self.mu, self.inv = np.asarray(mu), np.asarray(inv_std)
         self.gram = np.zeros((self.g, self.g), dtype=float64)
-        # Pack just one channel, independently of transform width.
-        height = min(self.n, 32 * tile_rows(self.g))
+        # Pack just one 64 MiB channel, independently of transform width.
+        height = min(self.n, tile_rows(self.g))
         panel = np.empty((height, self.g), dtype=float64)
         size = 0
         for _, x in self.blocks():
@@ -1203,41 +1470,88 @@ class CenteredLogRates:
             rates = values / np.repeat(self.divisor[rows], np.diff(ptr))
             yield rows, ptr, cols, signed_log1p(rates, self.g)
 
-    def moments(self):
-        s1, s2 = np.zeros((2, self.g), dtype=float64)
-        for _, _, cols, y in self._rates():
-            s1 += np.bincount(cols, weights=y, minlength=self.g)
-            s2 += np.bincount(cols, weights=y*y, minlength=self.g)
-        return _array(s1), _array(s2)
+    def _row_slices(self):
+        return self.source._row_slices()
 
-    def _matrix(self, width):
+    def _chunk_csr(self, rows):
         from scipy.sparse import csr_matrix
-        row_limit = tile_rows(width)
-        for rows, ptr, cols, y in self._rates():
-            # Preserve the original sparse row order; cap dense right-hand
-            # scratch even when there are long runs of all-zero cells.
-            for i in range(0, len(ptr)-1, row_limit):
-                j = min(len(ptr)-1, i+row_limit)
-                sl = slice(ptr[i], ptr[j])
-                yield (slice(rows.start+i, rows.start+j),
-                       csr_matrix((y[sl], cols[sl], ptr[i:j+1]-ptr[i]), shape=(j-i, self.g)))
+        p0, p1 = int(self.source.indptr[rows.start]), int(self.source.indptr[rows.stop])
+        ptr = self.source.indptr[rows.start : rows.stop + 1] - p0
+        if p1 == p0:
+            return csr_matrix((rows.stop - rows.start, self.g), dtype=float64)
+        cols = self.source.indices[p0:p1]
+        vals = np.asarray(self.source.link(_array(np.asarray(self.source.values[p0:p1], dtype=float64))), dtype=float64)
+        rates = vals / np.repeat(self.divisor[rows], np.diff(ptr))
+        # Direct scalar ufunc inside worker (avoids nested pool dispatch)
+        y = np.abs(rates)
+        y *= float(self.g)
+        np.log1p(y, out=y)
+        np.copysign(y, rates, out=y)
+        return csr_matrix((y, cols, ptr), shape=(rows.stop - rows.start, self.g), copy=False)
+
+    def moments(self):
+        slices = self._row_slices()
+        if not slices:
+            z = np.zeros(self.g, dtype=float64)
+            return _array(z.copy()), _array(z.copy())
+
+        def _one(rows):
+            x = self._chunk_csr(rows)
+            if x.nnz == 0:
+                return None
+            return (
+                np.bincount(x.indices, weights=x.data, minlength=self.g),
+                np.bincount(x.indices, weights=x.data * x.data, minlength=self.g),
+            )
+
+        parts = parallel_columns(_one, slices)
+        s1, s2 = np.zeros((2, self.g), dtype=float64)
+        for item in parts:
+            if item is not None:
+                s1 += item[0]
+                s2 += item[1]
+        return _array(s1), _array(s2)
 
     def standardize(self, mu, inv_std):
         self.mu = np.asarray(mu)
         self.inv = np.asarray(inv_std)
 
     def cross(self, left, right):
-        """Z[:, left].T @ Z[:, right], returning only that block.
+        """Z[:, left].T @ Z[:, right] using exact sparse-by-dense algebraic centering.
 
-        Expanding one cache-sized block enables one dense product, rather
-        than repeated sparse scatters into the (typically wide) result.
+        Avoids densifying the wide non-TF block while remaining exact for any
+        centering vector mu: (X_L - 1 mu_L')' (X_R - 1 mu_R') = X_L' Y_R - mu_L (1' Y_R).
         """
-        acc = np.zeros((len(left), len(right)), dtype=float64)
-        for _, x in self._matrix(self.g):
-            z = x.toarray()
-            z -= self.mu
-            z *= self.inv
-            acc += gemm(z[:, left].T, z[:, right])
+        l_idx = np.asarray(left, dtype=np.int64)
+        r_idx = np.asarray(right, dtype=np.int64)
+        if l_idx.size == 0 or r_idx.size == 0 or self.source.n == 0:
+            return _array(np.zeros((len(l_idx), len(r_idx)), dtype=float64))
+        mu_r = self.mu[r_idx]
+        slices = self._row_slices()
+
+        def _one(rows):
+            x = self._chunk_csr(rows)
+            yr = x[:, r_idx].toarray()
+            yr -= mu_r
+            col_sum = yr.sum(axis=0)
+            xl = x[:, l_idx]
+            prod = xl.T @ yr if xl.nnz else np.zeros((len(l_idx), len(r_idx)), dtype=float64)
+            return prod, col_sum
+
+        # Byte-bounded rounds (<= 128 MiB live dense tiles/products) so peak RAM stays bounded even at G=20k!
+        acc = np.zeros((len(l_idx), len(r_idx)), dtype=float64)
+        sum_yr = np.zeros(len(r_idx), dtype=float64)
+        est_tile_bytes = max(1, (len(l_idx) * len(r_idx) + 4096 * len(r_idx)) * 8)
+        batch_n = max(1, min(active_threads(), 8, (128 * 1024 * 1024) // est_tile_bytes))
+        for b0 in range(0, len(slices), batch_n):
+            parts = parallel_columns(_one, slices[b0 : b0 + batch_n])
+            for prod, csum in parts:
+                acc += prod
+                sum_yr += csum
+            del parts
+        acc -= np.outer(self.mu[l_idx], sum_yr)
+        acc *= self.inv[l_idx, None]
+        acc *= self.inv[None, r_idx]
         return _array(acc)
 
     def apply_gram(self, columns, vectors, output=None):
@@ -1246,15 +1560,26 @@ class CenteredLogRates:
         v = np.zeros((self.g, k), dtype=float64)
         v[columns] = np.asarray(vectors) * self.inv[columns, None]
         shift = np.einsum('i,ij->j', self.mu, v)
-        acc = np.zeros_like(v)
-        offset = np.zeros(k, dtype=float64)
-        for rows, x in self._matrix(k):
+        slices = self._row_slices()
+
+        def _one(rows):
+            x = self._chunk_csr(rows)
             y = x @ v
             y -= shift
-            acc += x.T @ y
-            offset += y.sum(axis=0)
             if output is not None:
                 output[rows] = y
+            return (x.T @ y if x.nnz else np.zeros_like(v)), y.sum(axis=0)
+
+        acc = np.zeros_like(v)
+        offset = np.zeros(k, dtype=float64)
+        est_tile_bytes = max(1, (self.g * k + 4096 * k) * 8)
+        batch_n = max(1, min(active_threads(), 8, (128 * 1024 * 1024) // est_tile_bytes))
+        for b0 in range(0, len(slices), batch_n):
+            parts = parallel_columns(_one, slices[b0 : b0 + batch_n])
+            for a_c, o_c in parts:
+                acc += a_c
+                offset += o_c
+            del parts
         result = acc[columns] - self.mu[columns, None] * offset
         return _array(result * self.inv[columns, None])
 
@@ -1363,10 +1688,11 @@ def profile_likelihood(log_x, log_zero, profile, active, grid):
     n, g = x.shape
     ll = np.zeros((len(grid), g), dtype=float64)
     powers = np.asarray(grid)
-    # Reserve the same 2 MiB of temporary storage per worker as in a
-    # measurement tile. Keep the three active arrays within that working set.
-    width = max(1, tile_rows(n) // 3)
+    # Keep per-worker temporary storage L2-sized while filling all active threads.
     cols = np.flatnonzero(active)
+    workers = active_threads()
+    l2_width = max(1, (2 * 1024 * 1024) // (max(n, 1) * float64.itemsize * 3))
+    width = max(1, min(l2_width, (len(cols) + workers - 1) // max(workers, 1))) if len(cols) else 1
     panels = [cols[j:j+width] for j in range(0, len(cols), width)]
 
     def one_panel(idx):

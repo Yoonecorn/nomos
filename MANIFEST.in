@@ -1,2 +1,6 @@
 include benchmarks/benchmark_scaling.py
+include benchmarks/metrics.py
+include benchmarks/reproduce.py
 include tools/build_cuda.py
+include src/nomos/_data/*.tsv
+include src/nomos/_data/*.txt

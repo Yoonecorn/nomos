@@ -1,12 +1,10 @@
 # NOMOS
 
-Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
-
 [PyPI](https://pypi.org/project/nomos-grn/) · [Changelog](https://raw.githubusercontent.com/openevidence/nomos/main/CHANGELOG.md) · [MIT License](https://raw.githubusercontent.com/openevidence/nomos/main/LICENSE)
 
 **NOMOS** infers directed, signed gene regulatory networks with finite-sample false discovery control from bulk or single-cell expression data, with zero tuning knobs.
 
-NOMOS installs as a lightweight package under one megabyte with no PyTorch dependency. It runs the same double-precision math on standard CPUs through NumPy and SciPy and on NVIDIA GPUs through bundled native CUDA kernels, and reads `.pbx` single-cell files and URLs directly with no extra dependencies.
+NOMOS installs as a lightweight package with no PyTorch dependency. It runs the same double-precision math across CPUs through NumPy and SciPy and across NVIDIA GPUs through bundled native CUDA kernels, includes curated human and mouse transcription-factor catalogs, streams backed `.h5ad` files and `.pbx` datasets directly, and supports compact AnnData export and model persistence.
 
 ## Installation and Quick Start
 
@@ -18,11 +16,11 @@ pip install nomos-grn
 import nomos
 
 result = nomos.fit(
-    X,                     # dense array, SciPy sparse matrix, AnnData, or .pbx path/URL
-    tf_names=tf_names,
+    X,                     # dense array, SciPy csr_matrix/csr_array, AnnData (in-memory or backed), or .pbx path/URL
+    tf_names=tf_names,     # explicit list, bundled "human"/"mouse" catalog, or None (auto-detected for G > 4,096)
     gene_names=gene_names,
     batch_key=batch_ids,   # optional string or integer batch covariate
-    device="auto",         # uses an NVIDIA GPU when present, otherwise CPU
+    device="auto",         # uses an NVIDIA GPU when present, otherwise multi-core CPU (set n_threads=...)
 )
 edges = result.regulons(fdr=0.05)
 ```
@@ -41,6 +39,10 @@ edges = result.regulons(fdr=0.05)
 
 ![NOMOS scaling, memory, and calibration checks](https://raw.githubusercontent.com/openevidence/nomos/main/figures/fig2_nomos_scaling_calibration.png)
 
+## Reproduce
+
+Run the self-contained calibration and workflow suite (`python3 benchmarks/reproduce.py --quick`) or download the public open DREAM4, DREAM5, and Jackson yeast benchmarks (`python3 benchmarks/reproduce.py --all --data-dir ./data`).
+
 ## How It Works
 
 NOMOS first detects the measurement scale of the input counts automatically so raw UMI counts, log-normalized expression, and continuous matrices are handled under one shared model. It then separates direct regulator-to-target effects from shared cell-state variation, sequencing-depth shifts, and batch covariates, combines directional evidence across regulators and targets, and calibrates edge calls with empirical-Bayes e-values so users get finite-sample false discovery control without choosing thresholds by hand.
@@ -55,14 +57,14 @@ NOMOS first detects the measurement scale of the input counts automatically so r
 
 Full version history and detailed paired benchmark tables live in [CHANGELOG.md](https://raw.githubusercontent.com/openevidence/nomos/main/CHANGELOG.md). See [CITATION.cff](https://raw.githubusercontent.com/openevidence/nomos/main/CITATION.cff) for citation metadata.
 
-MIT License. Copyright (c) 2026 Alexander Tarashansky, OpenEvidence.
-
 ```bibtex
 @software{tarashansky2026nomos,
-  author  = {Tarashansky, Alexander and {OpenEvidence}},
-  title   = {nomos: Causal Gene Regulatory Network Inference and In-Silico Perturbation for Single-Cell Transcriptomics},
-  year    = {2026},
-  url     = {https://github.com/openevidence/nomos},
-  note    = {Corresponding author: OpenEvidence}
+  author = {Tarashansky, Alexander and {OpenEvidence}},
+  title = {nomos: Causal Gene Regulatory Network Inference and In-Silico Perturbation for Single-Cell Transcriptomics},
+  year = {2026},
+  url = {https://github.com/openevidence/nomos},
+  note = {Corresponding author: OpenEvidence}
 }
 ```
+
+MIT License. Copyright (c) 2026 Alexander Tarashansky, OpenEvidence.
