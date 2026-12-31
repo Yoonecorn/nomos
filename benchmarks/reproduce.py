@@ -64,7 +64,7 @@ def _baseline_pearson(X: np.ndarray, tf_idx: np.ndarray) -> np.ndarray:
 
 
 def _baseline_ridge(X: np.ndarray, tf_idx: np.ndarray, alpha: float = 10.0) -> np.ndarray:
-    """Textbook CellOracle-style standardized Ridge regression from TFs to all genes."""
+    """Standardized unguided L2 Ridge regression from TFs to all genes (no ATAC/motif prior)."""
     Xc = np.asarray(X, dtype=np.float64)
     Xc = Xc - Xc.mean(axis=0, keepdims=True)
     sd = Xc.std(axis=0, keepdims=True)
@@ -252,61 +252,76 @@ def run_quick_planted_and_workflows(device: str = "cpu", n_threads: int | None =
     }
 
 
-def _eval_dataset(name: str, X: np.ndarray, gene_names: list[str], tf_idx: np.ndarray, true_edges, device: str, n_threads: int | None):
+def _baseline_marginal_var(X, tf_idx: np.ndarray) -> np.ndarray:
+    if sp.issparse(X):
+        ex = np.asarray(X.mean(axis=0), dtype=np.float64).ravel()
+        ex2 = np.asarray(X.power(2).mean(axis=0), dtype=np.float64).ravel()
+        var = np.maximum(ex2 - ex * ex, 0.0)
+    else:
+        var = np.asarray(X, dtype=np.float64).var(axis=0)
+    W = np.broadcast_to(var[None, :], (len(tf_idx), X.shape[1])).astype(np.float64).copy()
+    W[np.arange(len(tf_idx)), tf_idx] = 0.0
+    return W
+
+
+def _eval_dataset(
+    name: str,
+    X,
+    gene_names: list[str],
+    tf_idx: np.ndarray,
+    true_edges,
+    device: str,
+    n_threads: int | None,
+    tested_pairs: set[tuple[int, int]] | None = None,
+):
     t0 = time.perf_counter()
     res = nomos.fit(X, tf_names=tf_idx.tolist(), gene_names=gene_names, compute_fdr=True, **_fit_kw(device, n_threads))
     dt = time.perf_counter() - t0
+    X_dense = X.toarray().astype(np.float64, copy=False) if sp.issparse(X) else np.asarray(X, dtype=np.float64)
     row = {
         "dataset": name,
         "shape": [int(X.shape[0]), int(X.shape[1])],
         "n_tfs": int(len(tf_idx)),
         "nomos_time_s": round(dt, 3),
         "nomos_calls_5pct": int(res.selected.sum()) if res.selected is not None else 0,
-        "NOMOS": evaluate_directed_grn(res.weights, tf_idx, true_edges),
-        "Pearson": evaluate_directed_grn(_baseline_pearson(X, tf_idx), tf_idx, true_edges),
-        "Ridge": evaluate_directed_grn(_baseline_ridge(X, tf_idx), tf_idx, true_edges),
+        "NOMOS": evaluate_directed_grn(res.weights, tf_idx, true_edges, tested_pairs=tested_pairs),
+        "Pearson": evaluate_directed_grn(_baseline_pearson(X_dense, tf_idx), tf_idx, true_edges, tested_pairs=tested_pairs),
+        "Unguided_Ridge": evaluate_directed_grn(_baseline_ridge(X_dense, tf_idx), tf_idx, true_edges, tested_pairs=tested_pairs),
+        "Target_Var_Marginal": evaluate_directed_grn(_baseline_marginal_var(X, tf_idx), tf_idx, true_edges, tested_pairs=tested_pairs),
     }
-    for inc_name, W_inc in _optional_incumbent_scores(X, gene_names, tf_idx).items():
-        row[inc_name] = evaluate_directed_grn(W_inc, tf_idx, true_edges)
+    for inc_name, W_inc in _optional_incumbent_scores(X_dense, gene_names, tf_idx).items():
+        row[inc_name] = evaluate_directed_grn(W_inc, tf_idx, true_edges, tested_pairs=tested_pairs)
     return row
 
 
 def run_public_dream4(data_dir: Path, device: str, n_threads: int | None) -> list[dict]:
+    """Evaluate official DREAM4 Size 100 multifactorial against its matched multifactorial gold standard."""
     zpath = _download(PUBLIC_URLS["dream4_zip"], data_dir / "dream4_in_silico.zip")
     rows = []
     with zipfile.ZipFile(zpath, "r") as zf:
         for k in range(1, 6):
-            prefix = f"DREAM4 in-silico challenge/Size 100/DREAM4 training data/insilico_size100_{k}"
-            parts = []
             mf_member = f"DREAM4 in-silico challenge/Size 100 multifactorial/DREAM4 training data/insilico_size100_{k}_multifactorial.tsv"
-            if mf_member in zf.namelist():
-                with zf.open(mf_member) as fh:
-                    parts.append(pd.read_csv(fh, sep="\t"))
-            for suffix in ("wildtype", "knockouts", "knockdowns"):
-                member = f"{prefix}/insilico_size100_{k}_{suffix}.tsv"
-                with zf.open(member) as fh:
-                    parts.append(pd.read_csv(fh, sep="\t"))
-            ts_member = f"{prefix}/insilico_size100_{k}_timeseries.tsv"
-            with zf.open(ts_member) as fh:
-                df_ts = pd.read_csv(fh, sep="\t").drop(columns=["Time"], errors="ignore")
-            parts.append(df_ts)
-            df_all = pd.concat(parts, axis=0, ignore_index=True)
-            genes = list(map(str, df_all.columns))
+            gs_member = f"DREAM4 in-silico challenge/Size 100 multifactorial/DREAM4 gold standards/insilico_size100_multifactorial_{k}_goldstandard.tsv"
+            with zf.open(mf_member) as fh:
+                df_mf = pd.read_csv(fh, sep="\t")
+            genes = list(map(str, df_mf.columns))
             g_map = {g: i for i, g in enumerate(genes)}
-            X = df_all.to_numpy(dtype=np.float64)
-            gs_member = f"DREAM4 in-silico challenge/Size 100/DREAM4 gold standards/insilico_size100_{k}_goldstandard.tsv"
+            X = df_mf.to_numpy(dtype=np.float64)
             true_edges = set()
             with zf.open(gs_member) as fh:
                 for line in fh.read().decode("utf-8").splitlines():
-                    u, v, lbl = line.strip().split("\t")
-                    if int(float(lbl)) == 1 and u in g_map and v in g_map and u != v:
-                        true_edges.add((g_map[u], g_map[v]))
+                    parts = line.strip().split("\t")
+                    if len(parts) >= 3 and int(float(parts[2])) == 1:
+                        u, v = parts[0], parts[1]
+                        if u in g_map and v in g_map and u != v:
+                            true_edges.add((g_map[u], g_map[v]))
             tf_idx = np.arange(len(genes), dtype=int)
-            rows.append(_eval_dataset(f"DREAM4_Net{k}", X, genes, tf_idx, true_edges, device, n_threads))
+            rows.append(_eval_dataset(f"DREAM4_Multifactorial_Net{k}", X, genes, tf_idx, true_edges, device, n_threads))
     return rows
 
 
 def run_public_dream5(data_dir: Path, device: str, n_threads: int | None) -> list[dict]:
+    """Evaluate DREAM5 Nets 1, 3, 4 strictly over the official gold-standard tested pair universe."""
     zpath = _download(PUBLIC_URLS["dream5_zip"], data_dir / "dream5_challenge_data.zip")
     rows = []
     for k, label in [(1, "DREAM5_Net1_InSilico"), (3, "DREAM5_Net3_Ecoli"), (4, "DREAM5_Net4_Yeast")]:
@@ -320,33 +335,58 @@ def run_public_dream5(data_dir: Path, device: str, n_threads: int | None) -> lis
         genes = list(map(str, df_e.columns))
         g_map = {g: i for i, g in enumerate(genes)}
         tf_idx = np.array([g_map[t] for t in tf_list if t in g_map], dtype=int)
-        true_edges = set()
+        tf_set = set(tf_idx.tolist())
+        true_edges: set[tuple[int, int]] = set()
+        tested_pairs: set[tuple[int, int]] = set()
         for line in gs_lines:
             parts = line.strip().split("\t")
-            if len(parts) >= 3 and int(float(parts[2])) == 1:
-                u, v = parts[0], parts[1]
-                if u in g_map and v in g_map and u != v:
-                    true_edges.add((g_map[u], g_map[v]))
+            if len(parts) < 3:
+                continue
+            u, v, lbl = parts[0], parts[1], int(float(parts[2]))
+            if u in g_map and v in g_map and u != v and g_map[u] in tf_set:
+                pair = (g_map[u], g_map[v])
+                tested_pairs.add(pair)
+                if lbl == 1:
+                    true_edges.add(pair)
         X = df_e.to_numpy(dtype=np.float64)
-        rows.append(_eval_dataset(label, X, genes, tf_idx, true_edges, device, n_threads))
+        rows.append(_eval_dataset(label, X, genes, tf_idx, true_edges, device, n_threads, tested_pairs=tested_pairs))
     return rows
 
 
 def run_public_jackson_yeast(data_dir: Path, device: str, n_threads: int | None) -> dict:
+    """Stream Jackson 2020 yeast scRNA into float32 CSR (low RAM) and score against Tchourine 2018 gold standard."""
     expr_p = _download(PUBLIC_URLS["jackson_expr"], data_dir / "jackson2020_yeast_expr.tsv.gz")
     gold_p = _download(PUBLIC_URLS["jackson_gold"], data_dir / "jackson2020_yeast_gold.tsv")
-    with gzip.open(expr_p, "rt", encoding="utf-8") as fh:
-        df_e = pd.read_csv(fh, sep="\t", index_col=0)
-    # Keep top 2,000 most variable genes + gold-standard TFs
     gs = pd.read_csv(gold_p, sep="\t", index_col=0)
-    genes_all = list(map(str, df_e.columns))
+    with gzip.open(expr_p, "rt", encoding="utf-8") as fh:
+        header = fh.readline().rstrip("\r\n").split("\t")
+    genes_all = [str(c) for c in header[1:]]
+    g_total = len(genes_all)
     g_set = set(genes_all)
     tf_names = [str(c) for c in gs.columns if str(c) in g_set]
-    var = df_e.var(axis=0).sort_values(ascending=False)
-    keep_genes = list(dict.fromkeys(tf_names + list(map(str, var.index[:2000]))))
-    df_sub = df_e[keep_genes]
+
+    # Pass 1: chunked float32 variance scan (avoids multi-GB dense float64 DataFrame!)
+    n_rows = 0
+    col_sum = np.zeros(g_total, dtype=np.float64)
+    col_sq = np.zeros(g_total, dtype=np.float64)
+    for chunk in pd.read_csv(expr_p, sep="\t", index_col=0, chunksize=4096, dtype=np.float32):
+        arr = chunk.to_numpy(dtype=np.float64, copy=False)
+        n_rows += arr.shape[0]
+        col_sum += arr.sum(axis=0)
+        col_sq += np.einsum("ij,ij->j", arr, arr)
+    var = np.maximum(col_sq / max(n_rows, 1) - (col_sum / max(n_rows, 1)) ** 2, 0.0)
+    top_var_genes = [genes_all[i] for i in np.argsort(-var)[:2000]]
+    keep_genes = list(dict.fromkeys(tf_names + top_var_genes))
+    keep_idx = np.array([genes_all.index(g) for g in keep_genes], dtype=np.int64)
     g_map = {g: i for i, g in enumerate(keep_genes)}
     tf_idx = np.array([g_map[t] for t in tf_names], dtype=int)
+
+    # Pass 2: stream selected columns into compact CSR float32
+    csr_chunks = []
+    for chunk in pd.read_csv(expr_p, sep="\t", index_col=0, usecols=[0] + (keep_idx + 1).tolist(), chunksize=4096, dtype=np.float32):
+        csr_chunks.append(sp.csr_matrix(chunk[keep_genes].to_numpy(dtype=np.float32, copy=False)))
+    X_csr = sp.vstack(csr_chunks, format="csr")
+
     true_edges = set()
     for tgt in gs.index:
         tgt_s = str(tgt)
@@ -356,8 +396,7 @@ def run_public_jackson_yeast(data_dir: Path, device: str, n_threads: int | None)
         for tf_s in tf_names:
             if float(gs.loc[tgt, tf_s]) != 0.0 and g_map[tf_s] != gi:
                 true_edges.add((g_map[tf_s], gi))
-    X = df_sub.to_numpy(dtype=np.float32)
-    return _eval_dataset("Jackson_2020_Yeast_scRNA", X, keep_genes, tf_idx, true_edges, device, n_threads)
+    return _eval_dataset("Jackson_2020_Yeast_scRNA", X_csr, keep_genes, tf_idx, true_edges, device, n_threads)
 
 
 def _fmt_metric(d: dict, key: str) -> str:
@@ -408,12 +447,13 @@ def main() -> None:
         rows.extend(run_public_dream5(args.data_dir, args.device, args.n_threads))
         rows.append(run_public_jackson_yeast(args.data_dir, args.device, args.n_threads))
         summary["benchmarks"] = rows
-        print("\n| Dataset | NOMOS EPR | Pearson EPR | Ridge EPR | NOMOS AUROC | Time (s) |")
-        print("|---|---:|---:|---:|---:|---:|")
+        print("\n| Dataset | NOMOS EPR | NOMOS wT_AUC | Pearson EPR | Unguided Ridge EPR | Tgt-Var Marginal EPR | Time (s) |")
+        print("|---|---:|---:|---:|---:|---:|---:|")
         for r in rows:
             print(
-                f"| {r['dataset']} | {_fmt_metric(r['NOMOS'], 'epr')} | {_fmt_metric(r['Pearson'], 'epr')} "
-                f"| {_fmt_metric(r['Ridge'], 'epr')} | {_fmt_metric(r['NOMOS'], 'auroc')} | {r['nomos_time_s']:6.2f} |"
+                f"| {r['dataset']} | {_fmt_metric(r['NOMOS'], 'epr')} | {_fmt_metric(r['NOMOS'], 'wT_auroc')} "
+                f"| {_fmt_metric(r['Pearson'], 'epr')} | {_fmt_metric(r['Unguided_Ridge'], 'epr')} "
+                f"| {_fmt_metric(r['Target_Var_Marginal'], 'epr')} | {r['nomos_time_s']:6.2f} |"
             )
         print(
             "\nAdditional public single-cell Perturb-seq/multiome accessions (loadable via GEO/SCP/pertpy): "
