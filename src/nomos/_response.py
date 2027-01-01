@@ -2207,10 +2207,18 @@ def _stream_batch_harmonization(x_view, batch_ids, c_link: float, max_val: float
             if np.any(mb):
                 diff = pr[mb] - mu_b[b : b + 1]
                 ss_b[b] += np.einsum("ij,ij->j", diff, diff)
-    sd_b = np.sqrt(np.maximum(ss_b / np.maximum(cnt, 1.0), 0.0))
-    p_sd = np.sqrt(np.maximum(ss_b.sum(axis=0, keepdims=True) / float(max(n, 1)), 0.0))
-    floor_sd = np.maximum(p_sd * 1e-10, 1e-300)
-    scale_b = np.where(sd_b > floor_sd, np.clip(p_sd / np.maximum(sd_b, 1e-300), 0.05, 20.0), 1.0)
+    df_b = np.maximum(cnt - 1.0, 0.0)
+    df_tot = float(df_b.sum())
+    if df_tot > 0.0:
+        p_sd = np.sqrt(np.maximum(ss_b.sum(axis=0, keepdims=True) / df_tot, 0.0))
+        sd_b = np.sqrt(np.maximum(ss_b / np.maximum(df_b, 1.0), 0.0))
+        floor_sd = np.maximum(p_sd * 1e-10, 1e-300)
+        w_b = (df_b * df_b) / (df_b * df_b + 16.0)
+        active_sd = (df_b > 0.0) & (sd_b > floor_sd)
+        ratio = np.where(active_sd, p_sd / np.maximum(sd_b, 1e-300), 1.0)
+        scale_b = np.clip(np.where(active_sd, np.power(np.maximum(ratio, 1e-12), w_b), 1.0), 0.05, 20.0)
+    else:
+        scale_b = np.ones_like(mu_b)
     return (b_codes, mu_b, scale_b, mu_g)
 
 
@@ -3523,7 +3531,35 @@ def _exact_all_n_multi_weight(
                 mu_b64[b_id].div_(cnt_b[b_id])
         mu_b = mu_b64.to(work_dt)
 
-    def _unit_block(i0: int, i1: int):
+    tiny_batch_mask = None
+    if b_arr is not None:
+        cnt_b_all = np.bincount(b_arr, minlength=n_batches)
+        tiny_ids = (cnt_b_all >= 2) & (cnt_b_all <= 8)
+        if bool(np.any(tiny_ids)):
+            tiny_batch_mask = tiny_ids
+
+    def _neg_tiny_batch_c4(p_tiny_np: np.ndarray, b_tiny_np: np.ndarray) -> float:
+        if p_tiny_np.shape[0] < 2:
+            return 0.0
+        order = np.argsort(b_tiny_np, kind="stable")
+        b_s = b_tiny_np[order]
+        p_s = p_tiny_np[order]
+        splits = np.flatnonzero(np.diff(b_s)) + 1
+        starts = np.concatenate(([0], splits))
+        ends = np.concatenate((splits, [b_s.size]))
+        neg4 = 0.0
+        for s0, s1 in zip(starts, ends):
+            if s1 - s0 >= 2:
+                pb = p_s[s0:s1]
+                gb = pb @ pb.T
+                np.fill_diagonal(gb, 0.0)
+                neg = gb[gb < 0.0]
+                if neg.size > 0:
+                    n2 = neg * neg
+                    neg4 += float((n2 * n2).sum())
+        return neg4
+
+    def _unit_block(i0: int, i1: int, return_b: bool = False):
         yb = _row_block(i0, i1)
         if mu_b is not None:
             b_t = torch.as_tensor(b_arr[i0:i1], dtype=torch.long, device=dev)
@@ -3534,8 +3570,12 @@ def _exact_all_n_multi_weight(
         rn = torch.linalg.vector_norm(yc, dim=1, keepdim=True)
         kp = rn.squeeze(1) > 1e-10
         if not bool(kp.any()):
-            return None
-        return yc[kp] / rn[kp]
+            return (None, None) if return_b else None
+        u_out = yc[kp] / rn[kp]
+        if return_b:
+            kp_np = np.asarray(kp.cpu().numpy(), dtype=np.bool_)
+            return u_out, b_arr[i0:i1][kp_np]
+        return u_out
 
     r_use = min(int(r_sub), g_n, n)
     if r_use < 2:
@@ -3671,6 +3711,7 @@ def _exact_all_n_multi_weight(
             del u_chunks
             tr2 = 0.0
             tr4_el = 0.0
+            tr4_pos_el = 0.0
             rb_t = 4096 if dev is CPU else 1024
             for a0 in range(0, n_kp, rb_t):
                 a1 = min(n_kp, a0 + rb_t)
@@ -3679,6 +3720,8 @@ def _exact_all_n_multi_weight(
                 s2 = kaa.square()
                 tr2 += float(s2.sum().item())
                 tr4_el += float(s2.square().sum().item())
+                if b_arr is not None:
+                    tr4_pos_el += float(kaa.clamp_min(0.0).pow(4).sum().item())
                 del kaa, s2
                 for b0 in range(a1, n_kp, rb_t):
                     b1 = min(n_kp, b0 + rb_t)
@@ -3687,12 +3730,17 @@ def _exact_all_n_multi_weight(
                     s2b = kab.square()
                     tr2 += 2.0 * float(s2b.sum().item())
                     tr4_el += 2.0 * float(s2b.square().sum().item())
+                    if b_arr is not None:
+                        tr4_pos_el += 2.0 * float(kab.clamp_min(0.0).pow(4).sum().item())
                     del ub, kab, s2b
                 del ua
             del u_cpu
         c2_exact = max(tr2 - float(n_kp), 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
         c2_r = c2_exact
         c4_r = max(tr4_el - float(n_kp), 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
+        if b_arr is not None:
+            c4_pos = max(tr4_pos_el - float(n_kp), 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
+            c4_r = min(c4_r, 2.0 * c4_pos)
         k_wick_r = 3.0 + 6.0 * min(1.0, c2_exact)
     elif use_primal:
         if v_r_pre is not None and int(v_r_pre.shape[0]) == g_n and int(v_r_pre.shape[1]) >= 2:
@@ -3705,13 +3753,23 @@ def _exact_all_n_multi_weight(
             p2_d = 0.0
             p4_d = 0.0
             n_kp = 0
+            p_tiny_chunks = [] if tiny_batch_mask is not None else None
+            b_tiny_chunks = [] if tiny_batch_mask is not None else None
             for i0 in range(0, n, rb):
-                u = _unit_block(i0, min(n, i0 + rb))
+                if tiny_batch_mask is not None:
+                    u, b_kp = _unit_block(i0, min(n, i0 + rb), return_b=True)
+                else:
+                    u, b_kp = _unit_block(i0, min(n, i0 + rb)), None
                 if u is not None:
                     n_kp += int(u.shape[0])
                     s_mat.add_((u.T @ u).double() if fast_f32 else (u.T @ u))
                     p_w = u @ v_rw
                     del u
+                    if tiny_batch_mask is not None:
+                        m_t = tiny_batch_mask[b_kp]
+                        if bool(np.any(m_t)):
+                            p_tiny_chunks.append(p_w.double().cpu().numpy()[m_t])
+                            b_tiny_chunks.append(b_kp[m_t])
                     p2 = p_w.double().square().sum(dim=1)
                     p2_d += float(p2.square().sum().item())
                     p4_d += float(p2.pow(4).sum().item())
@@ -3730,8 +3788,13 @@ def _exact_all_n_multi_weight(
             tr2_r = float(ev_r.square().sum().item())
             tr4_r = float(ev_r.pow(4).sum().item())
             k_wick_r = 3.0 + 6.0 * (tr4_r / max(tr2_r * tr2_r, 1e-24))
+            neg_tiny_4 = (
+                _neg_tiny_batch_c4(np.concatenate(p_tiny_chunks, axis=0), np.concatenate(b_tiny_chunks, axis=0))
+                if (tiny_batch_mask is not None and p_tiny_chunks)
+                else 0.0
+            )
             c2_r = max(tr2_r - p2_d, 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
-            c4_r = max(float(q4.square().sum().item()) - p4_d, 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
+            c4_r = max(float(q4.square().sum().item()) - p4_d - neg_tiny_4, 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
             del m2, q4, ev_r
         else:
             s_mat = torch.zeros((g_n, g_n), dtype=torch.float64, device=dev)
@@ -3760,27 +3823,48 @@ def _exact_all_n_multi_weight(
             q4 = torch.zeros((r_act * r_act, r_act * r_act), dtype=torch.float64, device=dev)
             p2_d = 0.0
             p4_d = 0.0
+            p_tiny_chunks = [] if tiny_batch_mask is not None else None
+            b_tiny_chunks = [] if tiny_batch_mask is not None else None
             for i0 in range(0, n, rb):
-                u = _unit_block(i0, min(n, i0 + rb))
+                if tiny_batch_mask is not None:
+                    u, b_kp = _unit_block(i0, min(n, i0 + rb), return_b=True)
+                else:
+                    u, b_kp = _unit_block(i0, min(n, i0 + rb)), None
                 if u is not None:
                     p_w = u @ v_rw
                     del u
+                    if tiny_batch_mask is not None:
+                        m_t = tiny_batch_mask[b_kp]
+                        if bool(np.any(m_t)):
+                            p_tiny_chunks.append(p_w.double().cpu().numpy()[m_t])
+                            b_tiny_chunks.append(b_kp[m_t])
                     p2 = p_w.double().square().sum(dim=1)
                     p2_d += float(p2.square().sum().item())
                     p4_d += float(p2.pow(4).sum().item())
                     q2 = torch.cat([p_w * p_w[:, j:j + 1] for j in range(r_act)], dim=1)
                     q4.add_((q2.T @ q2).double() if fast_f32 else (q2.T @ q2))
                     del p_w, p2, q2
+            neg_tiny_4 = (
+                _neg_tiny_batch_c4(np.concatenate(p_tiny_chunks, axis=0), np.concatenate(b_tiny_chunks, axis=0))
+                if (tiny_batch_mask is not None and p_tiny_chunks)
+                else 0.0
+            )
             c2_r = max(tr2_r - p2_d, 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
-            c4_r = max(float(q4.square().sum().item()) - p4_d, 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
+            c4_r = max(float(q4.square().sum().item()) - p4_d - neg_tiny_4, 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
             del v_r, v_rw, q4
     else:
         u_chunks = []
+        b_kp_chunks = [] if tiny_batch_mask is not None else None
         n_kp = 0
         for i0 in range(0, n, rb):
-            u = _unit_block(i0, min(n, i0 + rb))
+            if tiny_batch_mask is not None:
+                u, b_kp = _unit_block(i0, min(n, i0 + rb), return_b=True)
+            else:
+                u, b_kp = _unit_block(i0, min(n, i0 + rb)), None
             if u is not None:
                 u_chunks.append(u.cpu().numpy())
+                if tiny_batch_mask is not None:
+                    b_kp_chunks.append(b_kp)
                 n_kp += int(u.shape[0])
                 del u
         if n_kp < 20:
@@ -3824,8 +3908,14 @@ def _exact_all_n_multi_weight(
             q2 = torch.cat([pb * pb[:, j:j + 1] for j in range(r_act)], dim=1)
             q4.add_(q2.T @ q2)
             del pb, q2
+        neg_tiny_4 = 0.0
+        if tiny_batch_mask is not None and b_kp_chunks:
+            b_kp_all = np.concatenate(b_kp_chunks, axis=0)
+            m_t = tiny_batch_mask[b_kp_all]
+            if bool(np.any(m_t)):
+                neg_tiny_4 = _neg_tiny_batch_c4(p_all.cpu().numpy()[m_t], b_kp_all[m_t])
         c2_r = max(tr2_r - p2_d, 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
-        c4_r = max(float(q4.square().sum().item()) - p4_d, 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
+        c4_r = max(float(q4.square().sum().item()) - p4_d - neg_tiny_4, 0.0) / max(float(n_kp) * float(n_kp - 1), 1.0)
         del p_all, p2, q4
 
     kurt_c = c4_r / max(c2_r * c2_r, 1e-12)
